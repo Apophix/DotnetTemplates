@@ -7,17 +7,39 @@ public partial class MigrationWorker : BackgroundService
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly IHostApplicationLifetime _applicationLifetime;
+    private readonly IHostEnvironment _environment;
     private readonly ILogger<MigrationWorker> _logger;
 
     public MigrationWorker(IServiceProvider serviceProvider, IHostApplicationLifetime applicationLifetime,
-        ILogger<MigrationWorker> logger)
+        IHostEnvironment environment, ILogger<MigrationWorker> logger)
     {
+        _environment = environment;
         _serviceProvider = serviceProvider;
         _applicationLifetime = applicationLifetime;
         _logger = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await RunMigrationsAndSeedersAsync(stoppingToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // A non-zero exit code tells Aspire (WaitForCompletion) and CI that migrations failed,
+            // so the API does not start against a database without the schema.
+            _logger.LogCritical(ex, "Database migration failed");
+            Environment.ExitCode = 1;
+        }
+        finally
+        {
+            // shut down the application once migrations are complete (or have failed)
+            _applicationLifetime.StopApplication();
+        }
+    }
+
+    private async Task RunMigrationsAndSeedersAsync(CancellationToken stoppingToken)
     {
         using var scope = _serviceProvider.CreateScope();
 
@@ -36,24 +58,22 @@ public partial class MigrationWorker : BackgroundService
             await dbContext.Database.MigrateAsync(stoppingToken);
         }
 
-        // dev seeding data
-        var seederTypes = AppDomain.CurrentDomain.GetAssemblies()
-            .SelectMany(assembly => assembly.GetTypes())
-            .Where(type => type.GetInterfaces().Any(i => i == typeof(IDevDataSeeder)));
-
-        foreach (var seederType in seederTypes)
+        // Test data and test accounts: Development and Staging only. Never in Production.
+        if (!_environment.IsDevelopment() && !_environment.IsStaging())
         {
-            if (scope.ServiceProvider.GetService(seederType) is not IDevDataSeeder seeder)
-            {
-                _logger.LogWarning("Could not resolve Data Seeder of type {SeederType}",
-                    seederType.FullName ?? "Unknown Seeder Type");
-                continue;
-            }
-            await seeder.SeedTestDataAsync(stoppingToken);
+            _logger.LogInformation("Skipping data seeders in the {Environment} environment",
+                _environment.EnvironmentName);
+            return;
         }
 
-        // shut down the application once migrations are complete
-        _applicationLifetime.StopApplication();
+        // Seeders come from DI: register each one as
+        // services.AddScoped<IDevDataSeeder, MySeeder>() in the module's Add{Module}Infrastructure().
+        // They run in registration order.
+        foreach (var seeder in scope.ServiceProvider.GetServices<IDevDataSeeder>())
+        {
+            _logger.LogInformation("Running data seeder {SeederType}", seeder.GetType().Name);
+            await seeder.SeedTestDataAsync(stoppingToken);
+        }
     }
 
     [LoggerMessage(LogLevel.Warning, "Could not resolve DbContext of type {DbContextType}")]

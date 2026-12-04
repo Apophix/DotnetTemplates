@@ -196,6 +196,8 @@ module acaAppProd 'modules/aca-app.bicep' = {
     appConfigurationEndpoint: appConfigurationProd.outputs.endpoint
     sqlConnectionStringSecretUri: kvProd.outputs.sqlConnectionStringSecretUri
     acrLoginServer: acr.outputs.loginServer
+    // So a Bicep redeploy keeps CORS working for the production frontend.
+    corsAllowedOrigins: 'https://${staticWebApp.outputs.defaultHostname}'
     minReplicas: 1
     revisionMode: 'Multiple'
   }

@@ -24,12 +24,10 @@ public static class ApiExtensions
         {
             builder.AddSerilogLogging();
 
-            builder.Services.Configure<JsonOptions>(o =>
-            {
-                o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
-                o.SerializerOptions.PropertyNameCaseInsensitive = true;
-                o.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
-            });
+            // JSON options for minimal APIs, controllers, and ProblemDetails.
+            // FastEndpoints uses its own serializer options, so UseApiDefaults applies the
+            // same settings there. Keep the two in step.
+            builder.Services.Configure<JsonOptions>(o => ConfigureJson(o.SerializerOptions));
 
             builder.Services.AddControllers();
             builder.Services.AddFastEndpoints();
@@ -42,19 +40,25 @@ public static class ApiExtensions
             // Replace with AddAuthentication(...).AddJwtBearer(...) when Entra External ID is configured.
             builder.Services.AddAuthentication();
 
+            // Allowed origins:
+            // - Cors:AllowedOrigins: comma-separated list. The Azure workflows and Bicep set it
+            //   (Cors__AllowedOrigins) to the Static Web App URL.
+            // - the web app URL that Aspire injects locally,
+            // - the standalone `npm run dev` URL (port 3000), in Development only.
+            HashSet<string> allowedOrigins = [];
+            var configuredOrigins = builder.Configuration["Cors:AllowedOrigins"]?
+                .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+            foreach (var origin in configuredOrigins)
+                allowedOrigins.Add(origin.TrimEnd('/'));
+            if (builder.Configuration["services:web:http:0"] is { Length: > 0 } webUrl)
+                allowedOrigins.Add(webUrl.TrimEnd('/'));
+            if (builder.Environment.IsDevelopment())
+                allowedOrigins.Add("http://localhost:3000");
+
             builder.Services.AddCors(c =>
                 c.AddDefaultPolicy(p =>
                 {
-                    p.SetIsOriginAllowed(o =>
-                    {
-                        var url = builder.Configuration["services:web:http:0"];
-                        var allowedOrigins = new HashSet<string> { "http://localhost:3000" };
-
-                        if (!string.IsNullOrEmpty(url))
-                            allowedOrigins.Add(url);
-
-                        return allowedOrigins.Contains(o);
-                    });
+                    p.SetIsOriginAllowed(allowedOrigins.Contains);
                     p.AllowAnyHeader();
                     p.AllowAnyMethod();
                     p.AllowCredentials();
@@ -73,27 +77,38 @@ public static class ApiExtensions
         /// </summary>
         public WebApplication UseApiDefaults()
         {
+            // Exception handling goes first, so it catches errors from all later middleware.
+            // It uses GlobalExceptionHandler and AddProblemDetails from AddApiDefaults.
+            app.UseExceptionHandler();
+
             if (app.Environment.IsDevelopment())
                 app.MapOpenApi();
 
-            app.UseCors();
-            app.UseExceptionHandler(_ => { });
             app.UseHttpsRedirection();
+            app.UseCors();
 
             app.UseAuthentication();
-            app.UseMiddleware<DevAuthMiddleware>();
+            // Local development only. Shared environments must use a real identity provider.
+            if (app.Environment.IsDevelopment())
+                app.UseMiddleware<DevAuthMiddleware>();
             app.UseAuthorization();
 
             app.MapControllers();
 
             app.UseFastEndpoints(c =>
             {
-                c.Serializer.Options.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
-                c.Serializer.Options.PropertyNameCaseInsensitive = true;
+                ConfigureJson(c.Serializer.Options);
                 c.Endpoints.ShortNames = true;
             });
 
             return app;
         }
+    }
+
+    private static void ConfigureJson(JsonSerializerOptions options)
+    {
+        options.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+        options.PropertyNameCaseInsensitive = true;
+        options.Converters.Add(new JsonStringEnumConverter());
     }
 }

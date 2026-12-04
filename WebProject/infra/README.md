@@ -16,7 +16,7 @@ Subscription
     ├── stwebprojectazureprefix<suffix>        Storage account (uploads blob container)
     ├── appconfig-webprojectazureprefix        App Configuration (feature flags, shared config)
     ├── asp-webprojectazureprefix              App Service Plan (Standard S1+)
-    │   └── app-webprojectazureprefix-api      .NET 10 API
+    │   └── app-webprojectazureprefix-api      .NET 11 API
     │       └── /slots/staging                 Staging slot
     └── swa-webprojectazureprefix              Static Web App (React SPA)
 ```
@@ -133,10 +133,10 @@ func kvRef(vaultName string, secretName string) string =>
   '@Microsoft.KeyVault(VaultName=${vaultName};SecretName=${secretName})'
 
 // Production slot gets prodKeyVaultName
-{ name: 'ConnectionStrings__DefaultConnection', value: kvRef(prodKeyVaultName, 'sql-connection-string') }
+{ name: 'ConnectionStrings__appdb', value: kvRef(prodKeyVaultName, 'sql-connection-string') }
 
 // Staging slot gets stagingKeyVaultName
-{ name: 'ConnectionStrings__DefaultConnection', value: kvRef(stagingKeyVaultName, 'sql-connection-string') }
+{ name: 'ConnectionStrings__appdb', value: kvRef(stagingKeyVaultName, 'sql-connection-string') }
 ```
 
 At runtime, App Service resolves the `@Microsoft.KeyVault(...)` string to the actual secret value using the managed identity — no secrets ever appear in plain text in app settings.
@@ -150,7 +150,7 @@ When a deployment slot is swapped into production, Azure swaps **all** app setti
 ```bicep
 var stickyApiSettingNames = [
   'ASPNETCORE_ENVIRONMENT'
-  'ConnectionStrings__DefaultConnection'
+  'ConnectionStrings__appdb'
   'AppConfiguration__Endpoint'
 ]
 ```
@@ -289,10 +289,11 @@ Commit pushed to main
   └─► deploy.yml
         ├─ build & test API + frontend (two frontend builds: staging + prod URLs)
         ├─ publish migration service binary
+        ├─ run migrations (+ seeders) against the shared staging database
         ├─ deploy API to staging slot
         ├─ deploy frontend to SWA staging environment
-        ├─ set CORS allowed origin on staging slot
-        ├─ smoke test staging API (12 attempts, 10 s apart)
+        ├─ set CORS allowed origins on staging slot (staging + production SWA URLs)
+        ├─ smoke test staging API (12 attempts, 10 s apart; /health includes a database check)
         ├─ run migrations against production database (from KV connection string)
         ├─ swap API staging → production
         └─ deploy frontend to SWA production

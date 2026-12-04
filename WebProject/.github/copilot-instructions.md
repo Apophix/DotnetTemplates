@@ -1,6 +1,6 @@
 # GitHub Copilot Instructions
 
-Full-stack web app: .NET 10 + FastEndpoints + EF Core + Aspire (backend), React 19 + TypeScript + TanStack + Tailwind v4 (frontend, SPA-only).
+Full-stack web app: .NET 11 + FastEndpoints + EF Core + Aspire (backend), React 19 + TypeScript + TanStack + Tailwind v4 (frontend, SPA-only).
 
 Detailed rules by file type are in `.github/instructions/` — this file covers workflow and cross-cutting concerns only.
 

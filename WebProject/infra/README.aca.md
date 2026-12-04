@@ -67,13 +67,14 @@ flowchart TD
     subgraph deploy_workflow[deploy.yml]
         B2[Build + test]
         D0[Build & push Docker image to ACR]
+        DS[Migrate + seed staging database]
         D1[Deploy image → staging Container App]
         D2[Deploy frontend → SWA staging]
         D3[Smoke test staging — 30 attempts]
         DM[Migrate production database]
         D4[Blue-green revision traffic shift]
         D5[Deploy frontend → SWA production]
-        B2 --> D0 --> D1 --> D2 --> D3 --> DM --> D4 --> D5
+        B2 --> D0 --> DS --> D1 --> D2 --> D3 --> DM --> D4 --> D5
     end
 
     subgraph teardown[pr.yml — on PR close]

@@ -28,8 +28,7 @@ public class SampleUnionEndpoint : Ep.NoReq.Res<SampleUnionResponse>
         var option2 = new SampleOption2 { Age = 30 };
 
         // For demonstration, we'll randomly return either option 1 or option 2
-        var random = new Random();
-        var response = random.Next(2) == 0 ? (SampleUnionResponse)option1 : (SampleUnionResponse)option2;
+        var response = Random.Shared.Next(2) == 0 ? (SampleUnionResponse)option1 : (SampleUnionResponse)option2;
 
         return Send.OkAsync(response, cancellation: ct);
     }

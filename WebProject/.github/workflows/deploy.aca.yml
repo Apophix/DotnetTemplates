@@ -8,6 +8,12 @@ permissions:
   id-token: write
   contents: read
 
+# One deploy at a time: a second push to main waits for the first run to finish, so two runs
+# never migrate, seed, or swap the shared staging environment at the same time.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build & test
@@ -17,15 +23,15 @@ jobs:
       stg_url: ${{ steps.urls.outputs.stg_url }}
       prod_url: ${{ steps.urls.outputs.prod_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: WebProject.Web/package-lock.json
 
@@ -38,10 +44,11 @@ jobs:
 
       - name: Test
         run: |
-          dotnet test WebProject.slnx \
+          dotnet test --solution WebProject.slnx \
             --configuration Release \
             --no-restore \
-            --filter "FullyQualifiedName!~Integration"
+            --filter-not-namespace "*.Integration" \
+            --ignore-exit-code 8  # 8 = zero tests ran (e.g. a test project with only integration tests)
 
       - name: Publish migration service
         run: |
@@ -50,7 +57,7 @@ jobs:
             --output publish/migration \
             --no-restore
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -90,7 +97,7 @@ jobs:
           done
           npm run build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-staging
           path: WebProject.Web/dist/client
@@ -106,29 +113,84 @@ jobs:
           done
           npm run build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: migration
           path: publish/migration
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-prod
           path: WebProject.Web/dist/client
 
-  deploy-staging:
-    name: Deploy to staging
+  # Migrate (and seed) the shared staging database BEFORE the new code reaches staging,
+  # so staging tests the new schema and a broken migration fails here, not in production.
+  migrate-staging:
+    name: Migrate staging database
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: migration
+          path: ./migration
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.x'
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run migrations against staging database
+        run: |
+          az_retry() {
+            local n=1 max=5 delay=15
+            until "$@"; do
+              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              sleep $delay
+            done
+          }
+          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
+            --query "[?tags.environment=='staging'].name" -o tsv)
+          CONN=$(az_retry az keyvault secret show \
+            --vault-name "${KV}" --name sql-connection-string \
+            --query value -o tsv)
+          echo "::add-mask::${CONN}"
+          DOTNET_ENVIRONMENT=Staging \
+          ConnectionStrings__appdb="${CONN}" \
+          dotnet ./migration/WebProject.MigrationService.dll \
+            --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
+
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            echo "## ✅ Migrate staging database" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## ❌ Migrate staging database failed" >> $GITHUB_STEP_SUMMARY
+            echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
+            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Migration failure**: check if migration is safe to re-run (EF migrations are idempotent)" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: [build, migrate-staging]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
         with:
           name: web-staging
           path: ./web
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -239,16 +301,16 @@ jobs:
     needs: smoke-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: migration
           path: ./migration
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -270,9 +332,10 @@ jobs:
             --vault-name "${KV}" --name sql-connection-string \
             --query value -o tsv)
           echo "::add-mask::${CONN}"
-          ASPNETCORE_ENVIRONMENT=Production \
-          ConnectionStrings__DefaultConnection="${CONN}" \
-          dotnet ./migration/WebProject.MigrationService.dll
+          DOTNET_ENVIRONMENT=Production \
+          ConnectionStrings__appdb="${CONN}" \
+          dotnet ./migration/WebProject.MigrationService.dll \
+            --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
 
       - name: Write job summary
         if: always()
@@ -291,14 +354,14 @@ jobs:
     needs: [build, migrate-prod]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-prod
           path: ./web
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}

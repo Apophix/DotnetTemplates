@@ -108,19 +108,22 @@ public static class Extensions
 
     public static WebApplication MapDefaultEndpoints(this WebApplication app)
     {
-        // Adding health checks endpoints to applications in non-development environments has security implications.
-        // See https://aka.ms/dotnet/aspire/healthchecks for details before enabling these endpoints in non-development environments.
-        if (app.Environment.IsDevelopment())
-        {
-            // All health checks must pass for app to be considered ready to accept traffic after starting
-            app.MapHealthChecks(HealthEndpointPath);
+        // These endpoints are mapped in every environment: the CI smoke tests, the App Service
+        // slot-swap check, and the Container Apps probes all call /health on staging and production.
+        // The default response is only "Healthy"/"Unhealthy" text, with no check details.
+        // Do not add a ResponseWriter that exposes check details without access control.
+        // See https://aka.ms/dotnet/aspire/healthchecks for more information.
 
-            // Only health checks tagged with the "live" tag must pass for app to be considered alive
-            app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions
-            {
-                Predicate = r => r.Tags.Contains("live")
-            });
-        }
+        // All health checks must pass for app to be considered ready to accept traffic after starting.
+        // Modules add their database checks here (see Add{Module}Infrastructure), so /health fails
+        // when the app cannot reach a database. Use /health for readiness and smoke tests.
+        app.MapHealthChecks(HealthEndpointPath);
+
+        // Only health checks tagged with the "live" tag must pass for app to be considered alive
+        app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions
+        {
+            Predicate = r => r.Tags.Contains("live")
+        });
 
         return app;
     }

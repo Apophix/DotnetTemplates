@@ -79,7 +79,8 @@
             ".github/workflows/pr.aca.yml",
             ".github/workflows/infra.yml",
             "config/sync-appconfig.aca.sh",
-            "WebProject.Api/Dockerfile"
+            "WebProject.Api/Dockerfile",
+            ".dockerignore"
           ]
         },
         {

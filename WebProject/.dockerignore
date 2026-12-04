@@ -1,0 +1,26 @@
+# Build context for WebProject.Api/Dockerfile is the solution root.
+# Keep the context small, and keep local and secret files out of the build layers.
+**/bin/
+**/obj/
+**/node_modules/
+**/.vs/
+**/.vscode/
+**/.idea/
+**/*.user
+**/TestResults/
+**/*.received.*
+**/appsettings.Development.json
+**/.env
+**/.env.*
+.git/
+.github/
+.claude/
+.copilot/
+.cursor/
+infra/
+config/
+docs/
+scripts/
+WebProject.Web/
+Dockerfile
+.dockerignore

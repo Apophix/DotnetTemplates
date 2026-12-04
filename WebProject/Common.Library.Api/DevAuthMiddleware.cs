@@ -7,6 +7,9 @@ namespace Common.Library.Api;
 
 /// <summary>
 /// Development-only middleware: injects a configured persona as the authenticated identity.
+/// It never runs outside the Development environment, whatever the configuration says.
+/// For staging and other shared environments, use a real identity provider with seeded
+/// test accounts (see "Authentication and seeding" in README.md).
 /// Select a persona per-request via the X-Dev-Persona header (defaults to Authentication:DevBypass:DefaultPersona).
 /// Each persona has its own sub/name/email/roles, making it easy to test role-based access.
 /// Replace with real Entra External ID JWT bearer auth when ready.
@@ -15,7 +18,7 @@ public class DevAuthMiddleware(IConfiguration config, IHostEnvironment env, Requ
 {
     public async Task InvokeAsync(HttpContext context)
     {
-        if (!env.IsProduction()
+        if (env.IsDevelopment()
             && config.GetValue<bool>("Authentication:DevBypass:Enabled")
             && context.User.Identity?.IsAuthenticated != true)
         {

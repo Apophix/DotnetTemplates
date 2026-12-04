@@ -5,7 +5,7 @@ alwaysApply: true
 
 # Global Rules
 
-Full-stack web app: .NET 10 + FastEndpoints + EF Core + Aspire (backend), React 19 + TypeScript + TanStack + Tailwind v4 (frontend, SPA-only).
+Full-stack web app: .NET 11 + FastEndpoints + EF Core + Aspire (backend), React 19 + TypeScript + TanStack + Tailwind v4 (frontend, SPA-only).
 
 ## Workflow Rules
 - **Commits**: Auto-commit is OK when working in a dedicated branch or autonomously; otherwise wait for explicit user instruction

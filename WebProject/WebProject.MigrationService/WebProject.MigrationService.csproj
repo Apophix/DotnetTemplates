@@ -1,9 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk.Worker">
 
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
-        <Nullable>enable</Nullable>
-        <ImplicitUsings>enable</ImplicitUsings>
         <UserSecretsId>dotnet-WebProject.MigrationService-cb54616e-252f-4015-b5b9-dc3bd4da57e7</UserSecretsId>
     </PropertyGroup>
 

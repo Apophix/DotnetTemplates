@@ -8,20 +8,26 @@ permissions:
   id-token: write
   contents: read
 
+# One deploy at a time: a second push to main waits for the first run to finish, so two runs
+# never migrate, seed, or swap the shared staging environment at the same time.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build & test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: WebProject.Web/package-lock.json
 
@@ -34,10 +40,11 @@ jobs:
 
       - name: Test
         run: |
-          dotnet test WebProject.slnx \
+          dotnet test --solution WebProject.slnx \
             --configuration Release \
             --no-restore \
-            --filter "FullyQualifiedName!~Integration"
+            --filter-not-namespace "*.Integration" \
+            --ignore-exit-code 8  # 8 = zero tests ran (e.g. a test project with only integration tests)
 
       - name: Publish API
         run: |
@@ -64,7 +71,7 @@ jobs:
           done
           npm run build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-staging
           path: WebProject.Web/dist/client
@@ -80,39 +87,96 @@ jobs:
           done
           npm run build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: api
           path: publish/api
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: migration
           path: publish/migration
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-prod
           path: WebProject.Web/dist/client
 
-  deploy-staging:
-    name: Deploy to staging
+  # Migrate (and seed) the shared staging database BEFORE the new code reaches staging,
+  # so staging tests the new schema and a broken migration fails here, not in production.
+  migrate-staging:
+    name: Migrate staging database
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          name: migration
+          path: ./migration
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.x'
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run migrations against staging database
+        run: |
+          az_retry() {
+            local n=1 max=5 delay=15
+            until "$@"; do
+              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              sleep $delay
+            done
+          }
+          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
+            --query "[?tags.environment=='staging'].name" -o tsv)
+          CONN=$(az_retry az keyvault secret show \
+            --vault-name "${KV}" --name sql-connection-string \
+            --query value -o tsv)
+          echo "::add-mask::${CONN}"
+          DOTNET_ENVIRONMENT=Staging \
+          ConnectionStrings__appdb="${CONN}" \
+          dotnet ./migration/WebProject.MigrationService.dll \
+            --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
+
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            echo "## ✅ Migrate staging database" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## ❌ Migrate staging database failed" >> $GITHUB_STEP_SUMMARY
+            echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
+            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Migration failure** — check if migration is safe to re-run (EF migrations are idempotent by default)" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: [build, migrate-staging]
+    outputs:
+      web_url: ${{ steps.swa_deploy.outputs.static_web_app_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
         with:
           name: api
           path: ./api
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-staging
           path: ./web
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -163,14 +227,20 @@ jobs:
           skip_app_build: true
           deployment_environment: staging
 
-      - name: Set CORS allowed origin on staging slot
+      - name: Set CORS allowed origins on staging slot
         run: |
+          # Allow both frontends. Cors__AllowedOrigins is not sticky, so after the swap the
+          # staging slot holds the old production value; with both URLs in it, the staging
+          # frontend and the production frontend each keep working whichever slot they reach.
+          SWA_HOSTNAME=$(az staticwebapp show \
+            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
+            --query defaultHostname -o tsv)
           for i in {1..6}; do
             az webapp config appsettings set \
               --resource-group rg-webprojectazureprefix \
               --name app-webprojectazureprefix-api \
               --slot staging \
-              --settings "Cors__AllowedOrigins=${{ steps.swa_deploy.outputs.static_web_app_url }}" \
+              --settings "Cors__AllowedOrigins=${{ steps.swa_deploy.outputs.static_web_app_url }},https://${SWA_HOSTNAME}" \
               --output none && exit 0
             echo "Attempt $i/6 failed (slot busy) — retrying in 15s..."
             sleep 15
@@ -218,16 +288,16 @@ jobs:
     needs: smoke-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: migration
           path: ./migration
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -249,9 +319,10 @@ jobs:
             --vault-name "${KV}" --name sql-connection-string \
             --query value -o tsv)
           echo "::add-mask::${CONN}"
-          ASPNETCORE_ENVIRONMENT=Production \
-          ConnectionStrings__DefaultConnection="${CONN}" \
-          dotnet ./migration/WebProject.MigrationService.dll
+          DOTNET_ENVIRONMENT=Production \
+          ConnectionStrings__appdb="${CONN}" \
+          dotnet ./migration/WebProject.MigrationService.dll \
+            --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
 
       - name: Write job summary
         if: always()
@@ -267,17 +338,17 @@ jobs:
 
   promote:
     name: Promote to production
-    needs: migrate-prod
+    needs: [deploy-staging, migrate-prod]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: web-prod
           path: ./web
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -291,12 +362,11 @@ jobs:
             [ $attempt -lt 3 ] && { echo "Attempt $attempt/3 failed — retrying in 15s..."; sleep 15; } || exit 1
           done
 
-      - name: Set CORS origin on staging slot to production SWA URL (pre-swap)
+      - name: Set CORS origins on staging slot (pre-swap)
         run: |
           # Non-sticky app settings travel with the slot during a swap.
-          # Cors__AllowedOrigins was set to the staging SWA URL in deploy-staging.
-          # Update it to the production SWA URL before the swap so the correct
-          # value lands in the production slot without requiring a post-swap restart.
+          # deploy-staging already set both frontend URLs. Set them again here in case an
+          # infra deploy reset the value in between, so the production slot gets both.
           SWA_HOSTNAME=$(az staticwebapp show \
             --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
             --query defaultHostname -o tsv)
@@ -305,7 +375,7 @@ jobs:
               --resource-group rg-webprojectazureprefix \
               --name app-webprojectazureprefix-api \
               --slot staging \
-              --settings "Cors__AllowedOrigins=https://${SWA_HOSTNAME}" \
+              --settings "Cors__AllowedOrigins=${{ needs.deploy-staging.outputs.web_url }},https://${SWA_HOSTNAME}" \
               --output none && exit 0
             echo "Attempt $i/6 failed (slot busy) — retrying in 15s..."
             sleep 15

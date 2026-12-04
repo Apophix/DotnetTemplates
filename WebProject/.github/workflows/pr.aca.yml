@@ -21,17 +21,17 @@ jobs:
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ── Build ──────────────────────────────────────────────────────────────
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.x'
+          dotnet-version: '11.x'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: WebProject.Web/package-lock.json
 
@@ -44,10 +44,11 @@ jobs:
 
       - name: Test
         run: |
-          dotnet test WebProject.slnx \
+          dotnet test --solution WebProject.slnx \
             --configuration Release \
             --no-restore \
-            --filter "FullyQualifiedName!~Integration"
+            --filter-not-namespace "*.Integration" \
+            --ignore-exit-code 8  # 8 = zero tests ran (e.g. a test project with only integration tests)
 
       - name: Publish migration service
         run: |
@@ -58,7 +59,7 @@ jobs:
 
       # ── Azure login ────────────────────────────────────────────────────────
 
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -152,9 +153,10 @@ jobs:
             --name "sql-connection-string-${{ env.SLOT }}" \
             --query value -o tsv)
           echo "::add-mask::${PR_CONN}"
-          ASPNETCORE_ENVIRONMENT=Staging \
-          ConnectionStrings__DefaultConnection="${PR_CONN}" \
-          dotnet ./publish/migration/WebProject.MigrationService.dll
+          DOTNET_ENVIRONMENT=Staging \
+          ConnectionStrings__appdb="${PR_CONN}" \
+          dotnet ./publish/migration/WebProject.MigrationService.dll \
+            --contentRoot "$PWD/publish/migration"  # load the published appsettings*.json, not files in the repo root
 
       # ── Provision PR Container App ─────────────────────────────────────────
 
@@ -219,7 +221,7 @@ jobs:
                 "ASPNETCORE_ENVIRONMENT=Staging" \
                 "AZURE_CLIENT_ID=${MI_CLIENT_ID}" \
                 "AppConfiguration__Endpoint=${APPCONFIG_ENDPOINT}" \
-                "ConnectionStrings__DefaultConnection=secretref:sql-connection-string" \
+                "ConnectionStrings__appdb=secretref:sql-connection-string" \
                 "SLOT_NAME=${{ env.SLOT }}" \
               --output none
           fi
@@ -320,13 +322,13 @@ jobs:
     if: github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps:
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Delete PR App Configuration entries
         run: |

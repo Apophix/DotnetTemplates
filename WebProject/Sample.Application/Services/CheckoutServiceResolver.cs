@@ -28,11 +28,9 @@ public class CheckoutServiceResolver : ICheckoutService
         _new = @new;
     }
 
-    // Delegates Variant to whichever implementation is active.
-    public string Variant => _legacy.Variant; // resolved lazily per-call below
-
     public async Task<CheckoutSummary> GetSummaryAsync(CancellationToken ct = default)
     {
+        // The flag is evaluated on every call, so a flag change takes effect without a restart.
         var service = await _features.IsEnabledAsync(FeatureFlags.ExampleFlag) ? _new : _legacy;
         return await service.GetSummaryAsync(ct);
     }

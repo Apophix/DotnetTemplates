@@ -5,11 +5,9 @@ namespace Sample.Application.Services;
 /// </summary>
 public class NewCheckoutService : ICheckoutService
 {
-    public string Variant => "new-checkout";
-
     public Task<CheckoutSummary> GetSummaryAsync(CancellationToken ct = default) =>
         Task.FromResult(new CheckoutSummary(
-            Variant: Variant,
+            Variant: CheckoutVariant.New,
             Description: "Streamlined multi-step checkout with express options",
             Total: 99.99m));
 }

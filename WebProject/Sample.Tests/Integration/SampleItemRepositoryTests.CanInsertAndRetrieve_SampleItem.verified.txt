@@ -1,0 +1,5 @@
+﻿{
+  Id: {Scrubbed},
+  Name: Integration test item,
+  CreatedAt: {Scrubbed}
+}

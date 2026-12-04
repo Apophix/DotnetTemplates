@@ -1,6 +1,8 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Sample.Application.Services;
+using Sample.Application.Services.Public;
 using Sample.Infrastructure;
+using Sample.Public;
 
 namespace Sample.Application;
 
@@ -11,6 +13,9 @@ public static class Extensions
         public IServiceCollection AddSampleApplication()
         {
             services.AddSampleInfrastructure();
+
+            // Public surface used by other modules (see Sample.Public).
+            services.AddScoped<ISampleService, SampleService>();
 
             // Variant service pattern: two keyed implementations + a resolver proxy.
             // Callers inject ICheckoutService normally; the resolver picks the active

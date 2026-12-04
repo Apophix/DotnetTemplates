@@ -148,6 +148,7 @@ module appService 'modules/app-service.bicep' = {
     prodKeyVaultName: kvProd.outputs.name
     stagingKeyVaultName: kvStg.outputs.name
     appConfigurationEndpoint: appConfiguration.outputs.endpoint
+    corsAllowedOrigins: 'https://${staticWebApp.outputs.defaultHostname}'
   }
 }
 

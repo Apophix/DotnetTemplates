@@ -2,9 +2,10 @@ namespace Sample.Application.Services;
 
 public interface ICheckoutService
 {
-    /// <summary>Returns which implementation variant is active.</summary>
-    string Variant { get; }
-
+    /// <summary>
+    /// Returns the checkout summary. <see cref="CheckoutSummary.Variant"/> tells which
+    /// implementation produced it.
+    /// </summary>
     Task<CheckoutSummary> GetSummaryAsync(CancellationToken ct = default);
 }
 

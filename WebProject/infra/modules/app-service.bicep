@@ -28,6 +28,9 @@ param stagingKeyVaultName string
 @description('App Configuration endpoint URL.')
 param appConfigurationEndpoint string
 
+@description('CORS allowed origins for the API (comma-separated). Bicep sets the production Static Web App URL; the deploy workflow adds the staging SWA URL.')
+param corsAllowedOrigins string
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -38,25 +41,28 @@ func kvRef(vaultName string, secretName string) string =>
 // Settings shared by every slot
 var commonSettings = [
   { name: 'AZURE_CLIENT_ID', value: managedIdentityClientId }
+  // Not sticky: it travels with the code during a swap. A Bicep redeploy resets it to the
+  // production SWA URL only, until the next deploy workflow run adds the staging URL again.
+  { name: 'Cors__AllowedOrigins', value: corsAllowedOrigins }
 ]
 
 // Settings that vary per slot — marked sticky so they survive a swap
 var prodApiSettings = concat(commonSettings, [
   { name: 'ASPNETCORE_ENVIRONMENT', value: 'Production' }
-  { name: 'ConnectionStrings__DefaultConnection', value: kvRef(prodKeyVaultName, 'sql-connection-string') }
+  { name: 'ConnectionStrings__appdb', value: kvRef(prodKeyVaultName, 'sql-connection-string') }
   { name: 'AppConfiguration__Endpoint', value: appConfigurationEndpoint }
 ])
 
 var stagingApiSettings = concat(commonSettings, [
   { name: 'ASPNETCORE_ENVIRONMENT', value: 'Staging' }
-  { name: 'ConnectionStrings__DefaultConnection', value: kvRef(stagingKeyVaultName, 'sql-connection-string') }
+  { name: 'ConnectionStrings__appdb', value: kvRef(stagingKeyVaultName, 'sql-connection-string') }
   { name: 'AppConfiguration__Endpoint', value: appConfigurationEndpoint }
 ])
 
 // Settings that must not travel with swapped content
 var stickyApiSettingNames = [
   'ASPNETCORE_ENVIRONMENT'
-  'ConnectionStrings__DefaultConnection'
+  'ConnectionStrings__appdb'
   'AppConfiguration__Endpoint'
 ]
 
@@ -91,7 +97,7 @@ resource apiApp 'Microsoft.Web/sites@2023-12-01' = {
     serverFarmId: plan.id
     httpsOnly: true
     siteConfig: {
-      linuxFxVersion: 'DOTNETCORE|10.0'
+      linuxFxVersion: 'DOTNETCORE|11.0'
       appSettings: prodApiSettings
       alwaysOn: true
       http20Enabled: true
@@ -124,7 +130,7 @@ resource apiStagingSlot 'Microsoft.Web/sites/slots@2023-12-01' = {
     serverFarmId: plan.id
     httpsOnly: true
     siteConfig: {
-      linuxFxVersion: 'DOTNETCORE|10.0'
+      linuxFxVersion: 'DOTNETCORE|11.0'
       appSettings: stagingApiSettings
       alwaysOn: true
       http20Enabled: true
