@@ -19,6 +19,8 @@
     </ItemGroup>
 
     <PropertyGroup>
+        <!-- appsettings*.json are built from config/*.yaml (Directory.Build.targets). -->
+        <GenerateConfig>true</GenerateConfig>
         <OpenApiGenerateDocumentsOptions>--document-name v1 --openapi-version OpenApi3_0</OpenApiGenerateDocumentsOptions>
     </PropertyGroup>
 

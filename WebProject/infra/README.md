@@ -86,7 +86,7 @@ infra/
     static-web-app.bicep    React SPA (Free tier, PR previews built-in)
 
 config/
-  appconfig.yaml            Environment-specific application settings
+  appconfig.yaml            All app settings as code; apps.api.* is synced to App Configuration (see README "Configuration as code")
   featureflags.yaml         Feature flag definitions (bootstrap-only)
   sync-appconfig.sh         Syncs YAML config to Azure App Configuration
 ```

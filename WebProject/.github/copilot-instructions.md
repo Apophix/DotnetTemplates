@@ -18,6 +18,7 @@ Detailed rules by file type are in `.github/instructions/` — this file covers 
 4. Use `useApiClient()` + TanStack Query in the frontend component
 
 ## Environment Variables
+- **Config as code**: every non-secret setting lives in `config/appconfig.yaml` (feature flags in `config/featureflags.yaml`). The build generates `appsettings*.json` and the web app's `.env*` files from it; never edit or commit those files
 - Frontend: `import.meta.env.VITE_*`
 - Backend: `IConfiguration` via DI
 - Never hardcode URLs or secrets

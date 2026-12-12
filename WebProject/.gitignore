@@ -483,3 +483,10 @@ $RECYCLE.BIN/
 
 # Verify snapshot testing
 *.received.*
+
+# Config as code: built from config/*.yaml by config/gen-config.cs on every build. Change the YAML instead.
+WebProject.Api/appsettings*.json
+WebProject.MigrationService/appsettings*.json
+WebProject.Web/.env
+WebProject.Web/.env.*
+!WebProject.Web/.env.example

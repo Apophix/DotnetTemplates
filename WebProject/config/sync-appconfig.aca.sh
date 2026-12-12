@@ -30,6 +30,33 @@ fi
 # Ensure PyYAML is available (not guaranteed on all GitHub Actions runners)
 python3 -m pip install --quiet pyyaml
 
+# Prints one section of the API's settings (apps.api.<section> in config/appconfig.yaml) as flat JSON, the form
+# App Configuration stores: nested mappings become "A:B" keys and lists "A:0", "A:1". Key Vault references
+# (keyVaultSecret) stay as they are. config/gen-config.cs builds the same values into appsettings*.json.
+api_section_json() {
+  python3 - "$1" <<'PYEOF'
+import json, sys, yaml
+# BaseLoader keeps every value as its source text ("1.10", "2024-01-01", "on"), as config/gen-config.cs does.
+with open('config/appconfig.yaml') as f:
+    data = yaml.load(f, Loader=yaml.BaseLoader) or {}
+section = ((data.get('apps') or {}).get('api') or {}).get(sys.argv[1]) or {}
+if not isinstance(section, dict):   # an empty or null section (staging: ~)
+    section = {}
+flat = {}
+def walk(prefix, value):
+    if isinstance(value, dict) and 'keyVaultSecret' not in value:
+        for k, v in value.items():
+            walk(f"{prefix}:{k}" if prefix else str(k), v)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            walk(f"{prefix}:{i}", v)
+    else:
+        flat[prefix] = "" if value in (None, "~", "null") else value
+walk('', section)
+print(json.dumps(flat))
+PYEOF
+}
+
 # Resolve the App Configuration store by environment tag.
 # Production scope uses the production-tagged store; all other scopes use the staging store.
 # This keeps staging CI writes completely isolated from the production store.
@@ -77,20 +104,6 @@ upsert_config_keys() {
 
   echo "Syncing config keys for section '${section}'..."
 
-  local section_json
-  section_json=$(python3 - <<'PYEOF'
-import yaml, json, sys, os
-
-section_name = os.environ['_SECTION']
-config_path = os.environ.get('_CONFIG_PATH', 'config/appconfig.yaml')
-
-with open(config_path) as f:
-    data = yaml.safe_load(f)
-
-section = data.get(section_name, {}) or {}
-print(json.dumps(section))
-PYEOF
-)
 
   # Iterate each key in the section JSON
   python3 - <<PYEOF2
@@ -240,12 +253,7 @@ case "$SCOPE" in
   shared)
     export _SECTION="shared"
     export _SECTION_JSON
-    _SECTION_JSON=$(python3 -c "
-import yaml, json
-with open('config/appconfig.yaml') as f:
-    data = yaml.safe_load(f)
-print(json.dumps(data.get('shared', {}) or {}))
-")
+    _SECTION_JSON=$(api_section_json shared)
     export _LABEL=""
     export _STORE="$STORE"
     export _RG="$RG"
@@ -260,12 +268,7 @@ print(json.dumps(data.get('shared', {}) or {}))
   staging)
     export _SECTION="staging"
     export _SECTION_JSON
-    _SECTION_JSON=$(python3 -c "
-import yaml, json
-with open('config/appconfig.yaml') as f:
-    data = yaml.safe_load(f)
-print(json.dumps(data.get('staging', {}) or {}))
-")
+    _SECTION_JSON=$(api_section_json staging)
     export _LABEL="staging"
     export _STORE="$STORE"
     export _RG="$RG"
@@ -280,12 +283,7 @@ print(json.dumps(data.get('staging', {}) or {}))
   production)
     export _SECTION="production"
     export _SECTION_JSON
-    _SECTION_JSON=$(python3 -c "
-import yaml, json
-with open('config/appconfig.yaml') as f:
-    data = yaml.safe_load(f)
-print(json.dumps(data.get('production', {}) or {}))
-")
+    _SECTION_JSON=$(api_section_json production)
     export _LABEL="production"
     export _STORE="$STORE"
     export _RG="$RG"

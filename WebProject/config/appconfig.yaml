@@ -1,31 +1,90 @@
-# AppConfig Configuration as Code
+# Application configuration as code: the source of truth for every non-secret setting of every app.
 #
-# This file defines application settings organized by environment label.
+# config/gen-config.cs builds each app's config files from this file on every build. Those files are build output
+# (git ignores them): change this file, never the generated files.
 #
-# Format:
-# - "shared" section: settings with no label (applies to all environments unless overridden)
-# - Environment labels (e.g., "staging", "production"): environment-specific overrides
+# Layout:
+#   apps:
+#     <app>:
+#       output: <folder>          the app's folder, from the repository root
+#       format: appsettings       .NET: appsettings.json (shared) + appsettings.<Env>.json (each environment)
+#             | dotenv            Vite: .env (shared) + .env.<env> (each environment; Vite mode = environment)
+#       featureFlags: true        optional: add config/featureflags.yaml as FeatureManagement
+#       shared:                   settings for every environment
+#       development:              overrides for one environment (lowercase; ASPNETCORE_ENVIRONMENT / Vite mode)
+#       staging:
+#       production:
 #
-# For Key Vault secrets:
-#   - keyVaultSecret: <name> — REQUIRED: the secret name within the vault
-#   - keyVaultName: <name> — OPTIONAL: explicit vault name override
-#     (when absent, the import script resolves the vault by environment tag)
+# Keys: "A:B:C: value" and nested mappings both work, as in appsettings.json.
+# Values: a plain YAML value keeps its type (true, 5); a quoted value is always a string.
+# Do not use null, ~ or "null" as a value: App Configuration (Azure) stores them as an empty string.
+#
+# One value, many apps: give it an anchor (&name) where it is defined, and use it (*name) where it is needed:
+#   api:  shared:  Auth:ClientId: &authClientId "abc"
+#   web:  shared:  VITE_AUTH_CLIENT_ID: *authClientId
+#
+# NO SECRETS in this file: it is committed, and every web value is built into the browser bundle.
+# Secrets come from environment variables: user secrets locally, and the host's secret store when deployed.
+# With the Azure infrastructure, an API value can be a Key Vault reference instead:
+#   Some:Secret:
+#     keyVaultSecret: some-secret      # REQUIRED: the secret's name in the vault
+#     keyVaultName: my-vault           # OPTIONAL: when absent, the sync script finds the vault by environment tag
+# The built appsettings files leave Key Vault references out. config/sync-appconfig*.sh puts apps.api (shared,
+# staging, production) into Azure App Configuration, which resolves the references at runtime.
 
-shared:
-  # Add settings that apply to all environments here.
-  # Example:
-  # App:SomeSetting: "shared value"
+apps:
+  api:
+    output: WebProject.Api
+    format: appsettings
+    featureFlags: true
+    shared:
+      Logging:LogLevel:
+        Default: Information
+        Microsoft.AspNetCore: Warning
+      AllowedHosts: "*"
+      # App:SomeSetting: "shared value"
 
-staging:
-  # Add staging-specific overrides here.
-  # Example:
-  # App:SomeSetting: "staging value"
-  # App:SomeSecret:
-  #   keyVaultSecret: some-secret-name
+    development:
+      # Local sign-in without an identity provider. The API turns this off outside Development.
+      Authentication:DevBypass:
+        Enabled: true
+        DefaultPersona: user
+        Personas:
+          user:
+            Sub: dev-user-001
+            Name: Dev User
+            Email: user@localhost
+            Roles: [User]
+          admin:
+            Sub: dev-admin-001
+            Name: Dev Admin
+            Email: admin@localhost
+            Roles: [User, Admin]
 
-production:
-  # Add production-specific overrides here.
-  # Example:
-  # App:SomeSetting: "production value"
-  # App:SomeSecret:
-  #   keyVaultSecret: some-secret-name
+    staging:
+      # App:SomeSetting: "staging value"
+      # App:SomeSecret:
+      #   keyVaultSecret: some-secret-name
+
+    production:
+      # App:SomeSetting: "production value"
+      # App:SomeSecret:
+      #   keyVaultSecret: some-secret-name
+
+  migrate:
+    output: WebProject.MigrationService
+    format: appsettings
+    shared:
+      Logging:LogLevel:
+        Default: Information
+        Microsoft.Hosting.Lifetime: Information
+    # Values for the seeders, per environment:
+    # development:
+    #   TestAccounts:AdminSub: dev-admin-001
+
+  web:
+    output: WebProject.Web
+    format: dotenv
+    shared:
+      # VITE_SOME_SETTING: "public value"   (only VITE_* names; every value is public)
+    # Development needs no VITE_API_BASE_URL: Aspire sets it to the API's address.

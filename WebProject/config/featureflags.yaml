@@ -1,20 +1,18 @@
-# Feature Flags Configuration as Code
+# Feature flags as code.
 #
-# This file defines feature flags with per-environment initial enabled states.
-#
-# All feature flags are bootstrap-only (skip-if-exists in the import script):
-# the first import sets the initial state; subsequent imports do not override
-# the flag state in Azure App Configuration unless explicitly deleted first.
+# - config/gen-config.cs writes them into the FeatureManagement section of every app with featureFlags: true in
+#   config/appconfig.yaml, on every build. GET /api/feature-flags returns their states.
+# - With the Azure infrastructure, config/sync-appconfig*.sh also creates them in Azure App Configuration. There
+#   they are bootstrap-only (skip-if-exists): the first import sets the initial state, and later imports do not
+#   change a flag that already exists, so you can toggle it in the Azure Portal.
 #
 # Format:
 # FlagName:
 #   description: Human-readable description
-#   shared:                    # OPTIONAL: initial state for all envs with no label
+#   shared:                    # OPTIONAL: the state in every environment
 #     enabled: true|false
-#   <environment-label>:       # Environment-specific initial state
+#   <environment>:             # OPTIONAL: an override for one environment (lowercase)
 #     enabled: true|false
-#
-# If no "shared" section is provided, the flag starts unset in all environments.
 #
 # Add your feature flags here:
 

@@ -72,7 +72,7 @@ jobs:
             npm ci && break
             [ $attempt -lt 3 ] && { echo "Attempt $attempt/3 failed — retrying in 15s..."; sleep 15; } || exit 1
           done
-          npm run build
+          npm run build -- --mode staging   # .env.staging (config/appconfig.yaml, apps.web.staging)
 
       # ── Azure login ────────────────────────────────────────────────────────
 

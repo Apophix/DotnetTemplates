@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "node ../config/gen-config.mjs",
     "dev": "vite dev --port 3000",
+    "prebuild": "node ../config/gen-config.mjs",
     "build": "tsr generate && vite build",
     "preview": "vite preview",
     "test": "vitest run --passWithNoTests",

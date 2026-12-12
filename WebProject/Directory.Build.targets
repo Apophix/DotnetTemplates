@@ -1,0 +1,58 @@
+<Project>
+  <!--
+    Configuration as code (config/). A project with <GenerateConfig>true</GenerateConfig> gets its appsettings*.json
+    from config/appconfig.yaml and config/featureflags.yaml on every build. The generated files are build output:
+    git ignores them. See config/appconfig.yaml.
+  -->
+  <PropertyGroup>
+    <ConfigAsCodeDir>$(MSBuildThisFileDirectory)config/</ConfigAsCodeDir>
+    <!-- Use the dotnet that runs this build, so the generator gets the same SDK. -->
+    <ConfigAsCodeDotnet>$(DOTNET_HOST_PATH)</ConfigAsCodeDotnet>
+    <ConfigAsCodeDotnet Condition="'$(ConfigAsCodeDotnet)' == ''">dotnet</ConfigAsCodeDotnet>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(GenerateConfig)' == 'true'">
+    <ConfigAsCodeInput Include="$(ConfigAsCodeDir)*.yaml;$(ConfigAsCodeDir)gen-config.cs" />
+  </ItemGroup>
+
+  <!-- Skipped while the YAML is older than the generated appsettings.json, and in IDE design-time builds. -->
+  <Target Name="GenerateConfigFromYaml"
+          Condition="'$(GenerateConfig)' == 'true' and '$(DesignTimeBuild)' != 'true'"
+          BeforeTargets="AssignTargetPaths"
+          Inputs="@(ConfigAsCodeInput)"
+          Outputs="$(MSBuildProjectDirectory)/appsettings.json">
+    <!--
+      Two first runs of `dotnet run` at the same time (a parallel solution build, or Aspire building the API while
+      the web app's predev script runs) can fail on dotnet run's shared build cache. So retry: the next attempt finds
+      the cache that the other run wrote. Exit code 2 means the YAML is wrong: no retry.
+    -->
+    <PropertyGroup>
+      <_ConfigAsCodeCommand>&quot;$(ConfigAsCodeDotnet)&quot; run --file &quot;$(ConfigAsCodeDir)gen-config.cs&quot;</_ConfigAsCodeCommand>
+    </PropertyGroup>
+    <Exec Command="$(_ConfigAsCodeCommand)" ContinueOnError="true">
+      <Output TaskParameter="ExitCode" PropertyName="_ConfigAsCodeExit" />
+    </Exec>
+    <Exec Command="$(_ConfigAsCodeCommand)" ContinueOnError="true"
+          Condition="'$(_ConfigAsCodeExit)' != '0' and '$(_ConfigAsCodeExit)' != '2'">
+      <Output TaskParameter="ExitCode" PropertyName="_ConfigAsCodeExit" />
+    </Exec>
+    <Exec Command="$(_ConfigAsCodeCommand)"
+          Condition="'$(_ConfigAsCodeExit)' != '0' and '$(_ConfigAsCodeExit)' != '2'" />
+    <Error Condition="'$(_ConfigAsCodeExit)' == '2'"
+           Text="config/gen-config.cs: config/*.yaml is not valid (see the error above)." />
+  </Target>
+
+  <!--
+    The SDK finds appsettings*.json when it evaluates the project, before the generator runs. On a fresh clone the
+    files do not exist yet, so add them again here, after the generator, so build and publish copy them.
+  -->
+  <Target Name="IncludeGeneratedConfig"
+          Condition="'$(GenerateConfig)' == 'true'"
+          AfterTargets="GenerateConfigFromYaml"
+          BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <Content Remove="appsettings*.json" />
+      <Content Include="appsettings*.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

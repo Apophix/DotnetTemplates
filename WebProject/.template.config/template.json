@@ -51,15 +51,20 @@
             "**/*.filelist",
             "**/*.user",
             "**/*.lock.json",
-            "**/node_modules/**"
+            "**/node_modules/**",
+            "WebProject.Api/appsettings*.json",
+            "WebProject.MigrationService/appsettings*.json",
+            "WebProject.Web/.env",
+            "WebProject.Web/.env.development",
+            "WebProject.Web/.env.staging",
+            "WebProject.Web/.env.production"
           ]
         },
         {
           "condition": "(!UseAzureAppServiceInfra && !UseAzureContainerInfra)",
           "exclude": [
             ".github/workflows/**",
-            "infra/**",
-            "config/**"
+            "infra/**"
           ]
         },
         {

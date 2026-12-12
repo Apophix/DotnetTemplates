@@ -138,8 +138,9 @@ Setup complete!
     https://localhost:17022
 
   Local dev is fully self-contained — no Azure connection required.
-  Feature flags:  appsettings.Development.json  (FeatureManagement section)
-  Auth:           dev bypass  (appsettings.Development.json Authentication:DevBypass)
+  Settings:       config/appconfig.yaml  (built into appsettings*.json and .env files on every build)
+  Feature flags:  config/featureflags.yaml
+  Auth:           dev bypass  (config/appconfig.yaml, apps.api.development, Authentication:DevBypass)
   Switch persona: add header  X-Dev-Persona: admin  (or any persona defined in config)
 
 "@ -ForegroundColor Cyan
