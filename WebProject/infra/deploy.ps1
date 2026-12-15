@@ -13,7 +13,10 @@
     SQL Server administrator password. Prompted securely if not provided.
 
 .PARAMETER WhatIf
-    Runs az stack sub validate instead of creating/updating the stack.
+    Shows the changes and stops.
+
+.PARAMETER Yes
+    Deploys without the confirmation question.
 
 .EXAMPLE
     ./infra/deploy.ps1
@@ -31,11 +34,17 @@ param(
     [securestring] $SqlAdminPassword,
 
     [Parameter()]
-    [switch] $WhatIf
+    [switch] $WhatIf,
+
+    [Parameter()]
+    [switch] $Yes
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Hardcoded on purpose: the active az login must never decide where this deploys.
+$SubscriptionId = 'your-azure-subscription-id'
 
 function Debug-Log([string] $msg) {
     Write-Host "[DEBUG] $msg" -ForegroundColor DarkGray
@@ -52,6 +61,15 @@ if (-not $azCmd) {
     exit 1
 }
 Debug-Log "az path            : $($azCmd.Source)"
+if ($SubscriptionId -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+    Write-Error "Set `$SubscriptionId at the top of this script to your Azure subscription ID"
+    exit 1
+}
+az account show --subscription $SubscriptionId --output none
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "This az login cannot see subscription $SubscriptionId. Run: az login"
+    exit 1
+}
 Debug-Log "az version         :"
 az version
 Debug-Log "az bicep version   :"
@@ -61,8 +79,17 @@ az bicep version
 # cmd.exe layer that causes exit 255 on deployment commands. Call Python
 # directly instead — PS handles .exe args reliably with no cmd.exe middleman.
 $azDir     = Split-Path $azCmd.Source
-$pythonExe = (Resolve-Path (Join-Path $azDir '..\python.exe')).Path
-Debug-Log "Python path        : $pythonExe"
+$pythonExe = Join-Path $azDir '..\python.exe'
+if (Test-Path $pythonExe) {
+    $azExe    = (Resolve-Path $pythonExe).Path
+    $azPrefix = @('-IBm', 'azure.cli')
+}
+else {
+    # Linux and macOS have no python.exe next to az. There, az is not a batch file.
+    $azExe    = $azCmd.Source
+    $azPrefix = @()
+}
+Debug-Log "az executable      : $azExe"
 
 if (-not $SqlAdminPassword) {
     $SqlAdminPassword = Read-Host 'SQL admin password' -AsSecureString
@@ -96,30 +123,43 @@ if ($LASTEXITCODE -ne 0) {
 Debug-Log "Compiled to        : $armFile"
 
 try {
-    if ($WhatIf) {
-        Write-Host 'Validating WebProject deployment stack...' -ForegroundColor Cyan
+    $stackName  = 'stack-webprojectazureprefix'
+    $parameters = @(
+        "location=$Location"
+        "staticWebAppLocation=$Location"
+        'sqlAdminLogin=sqladmin'
+        "sqlAdminPassword=$plainPassword"
+    )
 
-        & $pythonExe -IBm azure.cli stack sub validate `
-            --name stack-webprojectazureprefix `
-            --location $Location `
-            --template-file $armFile `
-            --parameters "location=$Location" "staticWebAppLocation=$Location" sqlAdminLogin=sqladmin "sqlAdminPassword=$plainPassword" `
-            --deny-settings-mode none `
-            --output table
-    }
-    else {
-        Write-Host 'Deploying WebProject infrastructure...' -ForegroundColor Cyan
+    # The preview and the deployment must use the same arguments, or the preview is wrong.
+    $stackArgs = @(
+        '--subscription', $SubscriptionId
+        '--location', $Location
+        '--template-file', $armFile
+        '--parameters'
+    ) + $parameters + @(
+        '--deny-settings-mode', 'none'
+        '--action-on-unmanage', 'deleteAll'
+        '--resources-without-delete-support', 'detach' # Key Vault secrets, for example
+    )
 
-        & $pythonExe -IBm azure.cli stack sub create `
-            --name stack-webprojectazureprefix `
-            --location $Location `
-            --template-file $armFile `
-            --parameters "location=$Location" "staticWebAppLocation=$Location" sqlAdminLogin=sqladmin "sqlAdminPassword=$plainPassword" `
-            --deny-settings-mode none `
-            --action-on-unmanage deleteAll `
-            --yes `
-            --output table
+    Write-Host "Previewing WebProject infrastructure in subscription $SubscriptionId..." -ForegroundColor Cyan
+    # PT3H follows the Azure docs (1 to 3 hours). The CLI 2.90 help says 1 to 30 days: if Azure rejects PT3H, use P1D.
+    & $azExe @azPrefix stack-whatif sub create @stackArgs `
+        --name "$stackName-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))" `
+        --stack-id "/subscriptions/$SubscriptionId/providers/Microsoft.Resources/deploymentStacks/$stackName" `
+        --retention-interval PT3H
+    if ($LASTEXITCODE -ne 0) { throw "Preview failed with exit code $LASTEXITCODE" }
+
+    if ($WhatIf) { exit 0 }
+
+    if (-not $Yes) {
+        $answer = Read-Host "Type 'deploy' to apply these changes to staging and production"
+        if ($answer -ne 'deploy') { Write-Host 'Cancelled.'; exit 1 }
     }
+
+    Write-Host 'Deploying WebProject infrastructure...' -ForegroundColor Cyan
+    & $azExe @azPrefix stack sub create @stackArgs --name $stackName --yes --output table
 }
 finally {
     Remove-Item $armFile -ErrorAction SilentlyContinue

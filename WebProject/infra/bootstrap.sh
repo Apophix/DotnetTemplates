@@ -10,9 +10,12 @@
 #   - Bicep extension: az bicep install
 #
 # Usage:
-#   ./infra/bootstrap.sh [--location <region>]
+#   bash infra/bootstrap.sh [--location <region>]
 
 set -euo pipefail
+
+# Hardcoded on purpose: the active az login must never decide where this deploys. Keep it the same as in deploy.sh.
+readonly SUBSCRIPTION_ID="your-azure-subscription-id"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCATION="centralus"
@@ -39,8 +42,12 @@ if ! command -v gh &>/dev/null; then
   echo "ERROR: gh CLI not found. Install from https://cli.github.com" >&2
   exit 1
 fi
-if ! az account show &>/dev/null; then
-  echo "ERROR: Not logged in to Azure. Run: az login" >&2
+if [[ ! "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
+  echo "ERROR: set SUBSCRIPTION_ID at the top of $(basename "$0") to your Azure subscription ID" >&2
+  exit 1
+fi
+if ! az account show --subscription "$SUBSCRIPTION_ID" --output none 2>/dev/null; then
+  echo "ERROR: this az login cannot see subscription ${SUBSCRIPTION_ID}. Run: az login" >&2
   exit 1
 fi
 if ! gh auth status &>/dev/null; then
@@ -71,36 +78,15 @@ echo ""
 # ── Register required resource providers ─────────────────────────────────────
 
 echo "Registering required Azure resource providers..."
-az provider register -n Microsoft.App --wait
-az provider register -n Microsoft.ContainerRegistry --wait
+az provider register --subscription "$SUBSCRIPTION_ID" -n Microsoft.App --wait
+az provider register --subscription "$SUBSCRIPTION_ID" -n Microsoft.ContainerRegistry --wait
 echo "✓ Resource providers registered"
 echo ""
 
-# ── Compile and deploy Bicep ──────────────────────────────────────────────────
-
-BICEP_FILE="${SCRIPT_DIR}/main.bicep"
-ARM_FILE="${BICEP_FILE%.bicep}.compiled.json"
-trap 'rm -f "$ARM_FILE"' EXIT
-
-echo "Compiling Bicep..."
-az bicep build --file "$BICEP_FILE" --outfile "$ARM_FILE"
-echo "✓ Compiled"
-echo ""
+# ── Preview and deploy ───────────────────────────────────────────────────────
 
 echo "Deploying infrastructure stack (this takes ~5-10 minutes)..."
-az stack sub create \
-  --name stack-webprojectazureprefix \
-  --location "${LOCATION}" \
-  --template-file "${ARM_FILE}" \
-  --parameters \
-    location="${LOCATION}" \
-    staticWebAppLocation="${LOCATION}" \
-    sqlAdminLogin=sqladmin \
-    sqlAdminPassword="${SQL_ADMIN_PASSWORD}" \
-  --deny-settings-mode none \
-  --action-on-unmanage deleteAll \
-  --yes \
-  --output table
+AZURE_SQL_ADMIN_PASSWORD="$SQL_ADMIN_PASSWORD" bash "${SCRIPT_DIR}/deploy.sh" --location "$LOCATION"
 
 echo ""
 echo "✓ Infrastructure deployed"

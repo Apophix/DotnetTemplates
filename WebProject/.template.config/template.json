@@ -28,6 +28,13 @@
       "description": "Short lowercase alphanumeric prefix for Azure resource names (3-10 chars, e.g. 'myapp'). Only used when UseAzureAppServiceInfra or UseAzureContainerInfra is true.",
       "defaultValue": "myapp",
       "replaces": "webprojectazureprefix"
+    },
+    "AzureSubscriptionId": {
+      "type": "parameter",
+      "datatype": "string",
+      "description": "Azure subscription ID that the infra scripts deploy to. If you omit it, the scripts stop until you set it. Only used when UseAzureAppServiceInfra or UseAzureContainerInfra is true.",
+      "defaultValue": "your-azure-subscription-id",
+      "replaces": "your-azure-subscription-id"
     }
   },
   "sources": [

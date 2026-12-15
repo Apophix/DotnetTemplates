@@ -20,6 +20,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Hardcoded on purpose: the active az login must never decide where this deploys. Keep it the same as in deploy.ps1.
+$SubscriptionId = 'your-azure-subscription-id'
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 Write-Host "WebProject Bootstrap" -ForegroundColor Cyan
@@ -40,9 +43,13 @@ if (-not (Test-Command 'gh')) {
     exit 1
 }
 
-$accountCheck = az account show 2>&1
+if ($SubscriptionId -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') {
+    Write-Error "Set `$SubscriptionId at the top of this script to your Azure subscription ID"
+    exit 1
+}
+az account show --subscription $SubscriptionId --output none
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "Not logged in to Azure. Run: az login"
+    Write-Error "This az login cannot see subscription $SubscriptionId. Run: az login"
     exit 1
 }
 
@@ -78,45 +85,23 @@ Write-Host ""
 # ── Register required resource providers ─────────────────────────────────────
 
 Write-Host "Registering required Azure resource providers..."
-az provider register -n Microsoft.App --wait
-az provider register -n Microsoft.ContainerRegistry --wait
+az provider register --subscription $SubscriptionId -n Microsoft.App --wait
+if ($LASTEXITCODE -ne 0) { Write-Error "Could not register Microsoft.App"; exit 1 }
+az provider register --subscription $SubscriptionId -n Microsoft.ContainerRegistry --wait
+if ($LASTEXITCODE -ne 0) { Write-Error "Could not register Microsoft.ContainerRegistry"; exit 1 }
 Write-Host "✓ Resource providers registered"
 Write-Host ""
 
-# ── Compile and deploy Bicep ──────────────────────────────────────────────────
+# ── Preview and deploy ───────────────────────────────────────────────────────
 
-$bicepFile = Join-Path $scriptDir 'main.bicep'
-$armFile   = Join-Path $scriptDir 'main.compiled.json'
+Write-Host "Deploying infrastructure stack (this takes ~5-10 minutes)..."
+& (Join-Path $scriptDir 'deploy.ps1') -Location $Location `
+    -SqlAdminPassword (ConvertTo-SecureString $SqlAdminPassword -AsPlainText -Force)
+if ($LASTEXITCODE -ne 0) { Write-Error "Infrastructure deployment failed"; exit 1 }
 
-try {
-    Write-Host "Compiling Bicep..."
-    az bicep build --file $bicepFile --outfile $armFile
-    if ($LASTEXITCODE -ne 0) { Write-Error "Bicep compilation failed"; exit 1 }
-    Write-Host "✓ Compiled" -ForegroundColor Green
-    Write-Host ""
-
-    Write-Host "Deploying infrastructure stack (this takes ~5-10 minutes)..."
-    az stack sub create `
-        --name stack-webprojectazureprefix `
-        --location $Location `
-        --template-file $armFile `
-        --parameters `
-            location=$Location `
-            staticWebAppLocation=$Location `
-            sqlAdminLogin=sqladmin `
-            "sqlAdminPassword=$SqlAdminPassword" `
-        --deny-settings-mode none `
-        --action-on-unmanage deleteAll `
-        --yes `
-        --output table
-
-    if ($LASTEXITCODE -ne 0) { Write-Error "Infrastructure deployment failed"; exit 1 }
-    Write-Host ""
-    Write-Host "✓ Infrastructure deployed" -ForegroundColor Green
-    Write-Host ""
-} finally {
-    if (Test-Path $armFile) { Remove-Item $armFile -Force }
-}
+Write-Host ""
+Write-Host "✓ Infrastructure deployed" -ForegroundColor Green
+Write-Host ""
 
 # ── Next steps ────────────────────────────────────────────────────────────────
 

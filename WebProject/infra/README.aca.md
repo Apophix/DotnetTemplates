@@ -167,6 +167,8 @@ A single user-assigned managed identity (`id-webprojectazureprefix`) is used by 
 
 Run once before the first CI/CD push. This registers the required Azure resource providers, deploys the full infrastructure stack, and stores the SQL admin password as a GitHub Actions secret.
 
+The scripts deploy to the subscription ID at the top of each script, never to the active `az` subscription. Set it with the `--AzureSubscriptionId` option when you create the project from the template, or edit the scripts.
+
 **Windows (PowerShell):**
 ```powershell
 ./infra/bootstrap.ps1
@@ -174,7 +176,7 @@ Run once before the first CI/CD push. This registers the required Azure resource
 
 **Linux/macOS (bash):**
 ```bash
-./infra/bootstrap.sh
+bash infra/bootstrap.sh
 ```
 
 After bootstrap completes, push an empty commit to trigger the first container deployment:
@@ -192,10 +194,14 @@ git push
 
 **Linux/macOS (bash):**
 ```bash
-./infra/deploy.sh
+bash infra/deploy.sh
 ```
 
-Both scripts prompt for the SQL admin password. They compile `main.bicep` to ARM JSON, then create/update the `stack-webprojectazureprefix` deployment stack. The current container images are preserved — the stack passes them back in as parameters to avoid resetting to the hello-world default.
+Both scripts prompt for the SQL admin password. They compile `main.bicep` to ARM JSON, then preview the changes to the `stack-webprojectazureprefix` deployment stack at subscription scope. They apply the changes after you type `deploy`. Use `--yes` or `-Yes` to skip the question.
+
+> **Warning:** The stack uses `deleteAll`. If you remove or rename a resource in Bicep, the next deployment deletes it and its data. Read the preview first.
+
+The current container images are preserved — the stack passes them back in as parameters to avoid resetting to the hello-world default.
 
 > **Note:** `infra.yml` handles all subsequent infrastructure changes automatically on push to `main` when `infra/**` files change. Manual re-deploys are only needed outside of CI/CD.
 

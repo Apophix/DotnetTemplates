@@ -184,6 +184,8 @@ The identity's client ID is provided to the app as `AZURE_CLIENT_ID`. The Azure 
 
 ### Initial deployment
 
+The scripts deploy to the subscription ID at the top of each script, never to the active `az` subscription. Set it with the `--AzureSubscriptionId` option when you create the project from the template, or edit the scripts.
+
 **Windows (PowerShell):**
 ```powershell
 ./infra/deploy.ps1
@@ -191,18 +193,20 @@ The identity's client ID is provided to the app as `AZURE_CLIENT_ID`. The Azure 
 
 **Linux/macOS (bash):**
 ```bash
-./infra/deploy.sh
+bash infra/deploy.sh
 ```
 
-Both scripts prompt for the SQL admin password interactively. They compile `main.bicep` to ARM JSON, then create/update the `stack-webprojectazureprefix` deployment stack at subscription scope.
+Both scripts prompt for the SQL admin password interactively. They compile `main.bicep` to ARM JSON, then preview the changes to the `stack-webprojectazureprefix` deployment stack at subscription scope. They apply the changes after you type `deploy`. Use `--yes` or `-Yes` to skip the question.
 
-#### What-if (dry run)
+> **Warning:** The stack uses `deleteAll`. If you remove or rename a resource in Bicep, the next deployment deletes it and its data. Read the preview first.
+
+#### What-if (show the changes and stop)
 
 ```powershell
 ./infra/deploy.ps1 -WhatIf
 ```
 ```bash
-./infra/deploy.sh --what-if
+bash infra/deploy.sh --what-if
 ```
 
 #### Override location
@@ -211,7 +215,7 @@ Both scripts prompt for the SQL admin password interactively. They compile `main
 ./infra/deploy.ps1 -Location eastus2
 ```
 ```bash
-./infra/deploy.sh --location eastus2
+bash infra/deploy.sh --location eastus2
 ```
 
 ### Idempotency
