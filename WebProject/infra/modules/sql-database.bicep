@@ -31,3 +31,6 @@ resource database 'Microsoft.Sql/servers/databases@2023-05-01-preview' = {
 }
 
 output databaseName string = database.name
+// No password, so this is not a secret: the app signs in as its managed identity (AZURE_CLIENT_ID), and the workflows
+// as their az login.
+output connectionString string = 'Server=tcp:${server.properties.fullyQualifiedDomainName},1433;Initial Catalog=${database.name};Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'

@@ -1,57 +1,73 @@
 targetScope = 'subscription'
 
+// One environment of WebProject: one deployment stack (stack-webprojectazureprefix-<environment>) that owns one
+// resource group (rg-webprojectazureprefix-<environment>). Deploy it with infra/deploy.sh.
+//
+// pr.yml adds an API and a database for each open pull request to the staging resource group.
+
+@description('The environment this deployment makes.')
+@allowed(['staging', 'production'])
+param environment string
+
 @description('The Azure region to deploy resources into.')
 param location string
 
-@description('SQL Server administrator login name.')
-param sqlAdminLogin string
-
-@description('SQL Server administrator password.')
-@secure()
-param sqlAdminPassword string
-
 @description('Azure region for the Static Web App. Must be one of the supported SWA regions (eastus2, westus2, centralus, westeurope, eastasia).')
-param staticWebAppLocation string = 'eastus2'
+param staticWebAppLocation string
 
-@description('Container image for the prod Container App (preserved across infra re-runs).')
-param prodContainerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Display name of the Microsoft Entra group that administers Azure SQL. It must contain this environment\'s managed identity.')
+param sqlAdminGroupName string
 
-@description('Container image for the staging Container App (preserved across infra re-runs).')
-param stgContainerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Object ID of that Microsoft Entra group.')
+param sqlAdminGroupObjectId string
+
+@description('Start of the subject in this repository\'s GitHub OIDC tokens, such as repo:owner/name.')
+param githubSubjectPrefix string
+
+@description('Container image of the API. deploy.sh passes the image that runs now; a new app starts with a placeholder.')
+param containerImage string
 
 // ---------------------------------------------------------------------------
 // Derived values
 // ---------------------------------------------------------------------------
 
 var prefix = 'webprojectazureprefix'
+var isProduction = environment == 'production'
 var uniqueSuffix = uniqueString(rg.id)
 
 var tags = {
   project: 'WebProject'
+  environment: environment
   managedBy: 'bicep'
 }
+
+// Only staging accepts pull requests: their workflow runs cannot sign in to production.
+var mainSubject = { name: 'github-main', subject: '${githubSubjectPrefix}:ref:refs/heads/main' }
+var prSubject = { name: 'github-prs', subject: '${githubSubjectPrefix}:pull_request' }
 
 // ---------------------------------------------------------------------------
 // Resource group
 // ---------------------------------------------------------------------------
 
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
-  name: 'rg-${prefix}'
+  name: 'rg-${prefix}-${environment}'
   location: location
   tags: tags
 }
 
 // ---------------------------------------------------------------------------
-// Shared resources
+// Resources
 // ---------------------------------------------------------------------------
 
+// The API runs as this identity, and the GitHub workflows sign in as it.
 module identity 'modules/managed-identity.bicep' = {
   name: 'identity'
   scope: rg
   params: {
-    name: 'id-${prefix}'
+    name: 'id-${prefix}-${environment}'
     location: location
     tags: tags
+    githubSubjects: isProduction ? [mainSubject] : [mainSubject, prSubject]
   }
 }
 
@@ -59,59 +75,34 @@ module sqlServer 'modules/sql-server.bicep' = {
   name: 'sqlServer'
   scope: rg
   params: {
-    name: 'sql-${prefix}'
+    name: 'sql-${prefix}-${environment}'
     location: location
     tags: tags
-    adminLogin: sqlAdminLogin
-    adminPassword: sqlAdminPassword
+    adminGroupName: sqlAdminGroupName
+    adminGroupObjectId: sqlAdminGroupObjectId
   }
 }
 
-module sqlDbProd 'modules/sql-database.bicep' = {
-  name: 'sqlDbProd'
+module sqlDatabase 'modules/sql-database.bicep' = {
+  name: 'sqlDatabase'
   scope: rg
   params: {
     serverName: sqlServer.outputs.serverName
-    databaseName: 'sqldb-${prefix}-prod'
+    databaseName: 'sqldb-${prefix}-${environment}'
     location: location
-    tags: union(tags, { environment: 'production' })
+    tags: tags
   }
 }
 
-module sqlDbStg 'modules/sql-database.bicep' = {
-  name: 'sqlDbStg'
+module keyVault 'modules/keyvault.bicep' = {
+  name: 'keyVault'
   scope: rg
   params: {
-    serverName: sqlServer.outputs.serverName
-    databaseName: 'sqldb-${prefix}-stg'
+    // At most 24 characters: a 10-character prefix leaves 5 for the suffix.
+    name: 'kv-${prefix}-${isProduction ? 'prod' : 'stg'}-${take(uniqueSuffix, 5)}'
     location: location
-    tags: union(tags, { environment: 'staging' })
-  }
-}
-
-// Two Key Vaults — prod secrets never touch staging/ephemeral environments
-module kvProd 'modules/keyvault.bicep' = {
-  name: 'kvProd'
-  scope: rg
-  params: {
-    name: 'kv-${prefix}-prod-${take(uniqueSuffix, 11)}'
-    location: location
-    tags: union(tags, { environment: 'production' })
+    tags: tags
     managedIdentityPrincipalId: identity.outputs.principalId
-    sqlConnectionString: 'Server=tcp:${sqlServer.outputs.serverFqdn},1433;Initial Catalog=${sqlDbProd.outputs.databaseName};User ID=${sqlAdminLogin};Password=${sqlAdminPassword};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'
-  }
-}
-
-module kvStg 'modules/keyvault.bicep' = {
-  name: 'kvStg'
-  scope: rg
-  params: {
-    name: 'kv-${prefix}-stg-${take(uniqueSuffix, 11)}'
-    location: location
-    tags: union(tags, { environment: 'staging' })
-    managedIdentityPrincipalId: identity.outputs.principalId
-    sqlConnectionString: 'Server=tcp:${sqlServer.outputs.serverFqdn},1433;Initial Catalog=${sqlDbStg.outputs.databaseName};User ID=${sqlAdminLogin};Password=${sqlAdminPassword};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'
-    allowSecretWrite: true  // CI/CD writes PR connection strings into the staging KV
   }
 }
 
@@ -119,119 +110,76 @@ module storage 'modules/storage.bicep' = {
   name: 'storage'
   scope: rg
   params: {
-    name: 'st${prefix}${uniqueSuffix}'
+    name: 'st${prefix}${take(uniqueSuffix, 12)}'
     location: location
     tags: tags
     managedIdentityPrincipalId: identity.outputs.principalId
   }
 }
 
-// Staging store — shared, staging, and PR labels (used by staging + all PR Container Apps)
 module appConfiguration 'modules/app-configuration.bicep' = {
   name: 'appConfiguration'
   scope: rg
   params: {
-    name: 'appconfig-${prefix}-${take(uniqueSuffix, 8)}'
-    location: location
-    tags: union(tags, { environment: 'staging' })
-    managedIdentityPrincipalId: identity.outputs.principalId
-  }
-}
-
-// Production store — production label only; isolated from staging CI writes
-module appConfigurationProd 'modules/app-configuration.bicep' = {
-  name: 'appConfigurationProd'
-  scope: rg
-  params: {
-    name: 'appconfig-${prefix}-prod-${take(uniqueSuffix, 8)}'
-    location: location
-    tags: union(tags, { environment: 'production' })
-    managedIdentityPrincipalId: identity.outputs.principalId
-  }
-}
-
-module acr 'modules/container-registry.bicep' = {
-  name: 'containerRegistry'
-  scope: rg
-  params: {
-    name: 'cr${prefix}'
+    name: 'appconfig-${prefix}-${environment}-${take(uniqueSuffix, 8)}'
     location: location
     tags: tags
     managedIdentityPrincipalId: identity.outputs.principalId
   }
 }
 
-module acaEnvProd 'modules/aca-environment.bicep' = {
-  name: 'acaEnvProd'
+// One registry for each environment. deploy.yml copies the tested image from staging to production.
+module acr 'modules/container-registry.bicep' = {
+  name: 'containerRegistry'
   scope: rg
   params: {
-    name: 'env-${prefix}-prod'
+    name: 'cr${prefix}${environment}'
     location: location
-    tags: union(tags, { environment: 'production' })
+    tags: tags
+    managedIdentityPrincipalId: identity.outputs.principalId
   }
 }
 
-module acaEnvStg 'modules/aca-environment.bicep' = {
-  name: 'acaEnvStg'
+module acaEnvironment 'modules/aca-environment.bicep' = {
+  name: 'acaEnvironment'
   scope: rg
   params: {
-    name: 'env-${prefix}-stg'
+    name: 'env-${prefix}-${environment}'
     location: location
-    tags: union(tags, { environment: 'staging' })
+    tags: tags
   }
-}
-
-module acaAppProd 'modules/aca-app.bicep' = {
-  name: 'acaAppProd'
-  scope: rg
-  params: {
-    name: 'app-${prefix}-api'
-    location: location
-    tags: union(tags, { environment: 'production' })
-    environmentId: acaEnvProd.outputs.environmentId
-    containerImage: prodContainerImage
-    managedIdentityId: identity.outputs.resourceId
-    managedIdentityClientId: identity.outputs.clientId
-    aspnetcoreEnvironment: 'Production'
-    appConfigurationEndpoint: appConfigurationProd.outputs.endpoint
-    sqlConnectionStringSecretUri: kvProd.outputs.sqlConnectionStringSecretUri
-    acrLoginServer: acr.outputs.loginServer
-    // So a Bicep redeploy keeps CORS working for the production frontend.
-    corsAllowedOrigins: 'https://${staticWebApp.outputs.defaultHostname}'
-    minReplicas: 1
-    revisionMode: 'Multiple'
-  }
-  dependsOn: [kvProd]
-}
-
-module acaAppStg 'modules/aca-app.bicep' = {
-  name: 'acaAppStg'
-  scope: rg
-  params: {
-    name: 'app-${prefix}-api-stg'
-    location: location
-    tags: union(tags, { environment: 'staging' })
-    environmentId: acaEnvStg.outputs.environmentId
-    containerImage: stgContainerImage
-    managedIdentityId: identity.outputs.resourceId
-    managedIdentityClientId: identity.outputs.clientId
-    aspnetcoreEnvironment: 'Staging'
-    appConfigurationEndpoint: appConfiguration.outputs.endpoint
-    sqlConnectionStringSecretUri: kvStg.outputs.sqlConnectionStringSecretUri
-    acrLoginServer: acr.outputs.loginServer
-    minReplicas: 0
-    revisionMode: 'Single'
-  }
-  dependsOn: [kvStg]
 }
 
 module staticWebApp 'modules/static-web-app.bicep' = {
   name: 'staticWebApp'
   scope: rg
   params: {
-    name: 'swa-${prefix}'
+    name: 'swa-${prefix}-${environment}'
     location: staticWebAppLocation
     tags: tags
+  }
+}
+
+module api 'modules/aca-app.bicep' = {
+  name: 'api'
+  scope: rg
+  params: {
+    name: 'app-${prefix}-api-${environment}'
+    location: location
+    tags: tags
+    environmentId: acaEnvironment.outputs.environmentId
+    containerImage: containerImage
+    managedIdentityId: identity.outputs.resourceId
+    managedIdentityClientId: identity.outputs.clientId
+    aspnetcoreEnvironment: isProduction ? 'Production' : 'Staging'
+    appConfigurationEndpoint: appConfiguration.outputs.endpoint
+    sqlConnectionString: sqlDatabase.outputs.connectionString
+    acrLoginServer: acr.outputs.loginServer
+    corsAllowedOrigins: 'https://${staticWebApp.outputs.defaultHostname}'
+    // Staging scales to zero. Production keeps one replica, so users never wait for a cold start.
+    minReplicas: isProduction ? 1 : 0
+    // Multiple: deploy.yml starts a new production revision at 0% traffic, then shifts traffic to it.
+    revisionMode: isProduction ? 'Multiple' : 'Single'
   }
 }
 
@@ -240,14 +188,10 @@ module staticWebApp 'modules/static-web-app.bicep' = {
 // ---------------------------------------------------------------------------
 
 output resourceGroupName string = rg.name
-output prodApiUrl string = 'https://${acaAppProd.outputs.fqdn}'
-output stagingApiUrl string = 'https://${acaAppStg.outputs.fqdn}'
-output acrLoginServer string = acr.outputs.loginServer
+output apiUrl string = 'https://${api.outputs.fqdn}'
 output webUrl string = 'https://${staticWebApp.outputs.defaultHostname}'
-output staticWebAppName string = staticWebApp.outputs.name
-output prodKeyVaultName string = kvProd.outputs.name
-output stagingKeyVaultName string = kvStg.outputs.name
-output prodAppConfigStoreName string = appConfigurationProd.outputs.name
-output stagingAppConfigStoreName string = appConfiguration.outputs.name
+output acrLoginServer string = acr.outputs.loginServer
+output keyVaultName string = keyVault.outputs.name
+output appConfigStoreName string = appConfiguration.outputs.name
 output sqlServerFqdn string = sqlServer.outputs.serverFqdn
 output managedIdentityClientId string = identity.outputs.clientId

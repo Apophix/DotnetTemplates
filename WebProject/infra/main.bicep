@@ -3,18 +3,20 @@ targetScope = 'subscription'
 @description('The Azure region to deploy resources into.')
 param location string
 
-@description('SQL Server administrator login name.')
-param sqlAdminLogin string
+@description('Display name of the Microsoft Entra group that administers Azure SQL. It must contain the managed identity.')
+param sqlAdminGroupName string
 
-@description('SQL Server administrator password.')
-@secure()
-param sqlAdminPassword string
+@description('Object ID of that Microsoft Entra group.')
+param sqlAdminGroupObjectId string
+
+@description('Start of the subject in this repository\'s GitHub OIDC tokens, such as repo:owner/name.')
+param githubSubjectPrefix string
 
 @description('Azure region for the Static Web App. Must be one of the supported SWA regions (eastus2, westus2, centralus, westeurope, eastasia).')
 param staticWebAppLocation string = 'eastus2'
 
-@description('App Service Plan SKU. Must be Standard or Premium to support deployment slots.')
-param appServicePlanSku object = { name: 'S1', tier: 'Standard', capacity: 1 }
+@description('App Service Plan SKU. Must support deployment slots (Standard or Premium).')
+param appServicePlanSku object
 
 // ---------------------------------------------------------------------------
 // Derived values
@@ -25,6 +27,7 @@ var uniqueSuffix = uniqueString(rg.id)
 
 var tags = {
   project: 'WebProject'
+  environment: 'shared' // staging and production share one plan and one app; the parts of one environment override this
   managedBy: 'bicep'
 }
 
@@ -49,6 +52,10 @@ module identity 'modules/managed-identity.bicep' = {
     name: 'id-${prefix}'
     location: location
     tags: tags
+    githubSubjects: [
+      { name: 'github-main', subject: '${githubSubjectPrefix}:ref:refs/heads/main' }
+      { name: 'github-prs', subject: '${githubSubjectPrefix}:pull_request' }
+    ]
   }
 }
 
@@ -59,8 +66,8 @@ module sqlServer 'modules/sql-server.bicep' = {
     name: 'sql-${prefix}'
     location: location
     tags: tags
-    adminLogin: sqlAdminLogin
-    adminPassword: sqlAdminPassword
+    adminGroupName: sqlAdminGroupName
+    adminGroupObjectId: sqlAdminGroupObjectId
   }
 }
 
@@ -86,16 +93,16 @@ module sqlDbStg 'modules/sql-database.bicep' = {
   }
 }
 
-// Two Key Vaults — prod secrets never touch staging/ephemeral environments
+// Two Key Vaults, so staging and PR environments read other secrets than production.
+// Names have at most 24 characters: a 10-character prefix leaves 5 for the suffix.
 module kvProd 'modules/keyvault.bicep' = {
   name: 'kvProd'
   scope: rg
   params: {
-    name: 'kv-${prefix}-prod-${take(uniqueSuffix, 11)}'
+    name: 'kv-${prefix}-prod-${take(uniqueSuffix, 5)}'
     location: location
     tags: union(tags, { environment: 'production' })
     managedIdentityPrincipalId: identity.outputs.principalId
-    sqlConnectionString: 'Server=tcp:${sqlServer.outputs.serverFqdn},1433;Initial Catalog=${sqlDbProd.outputs.databaseName};User ID=${sqlAdminLogin};Password=${sqlAdminPassword};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'
   }
 }
 
@@ -103,12 +110,10 @@ module kvStg 'modules/keyvault.bicep' = {
   name: 'kvStg'
   scope: rg
   params: {
-    name: 'kv-${prefix}-stg-${take(uniqueSuffix, 11)}'
+    name: 'kv-${prefix}-stg-${take(uniqueSuffix, 5)}'
     location: location
     tags: union(tags, { environment: 'staging' })
     managedIdentityPrincipalId: identity.outputs.principalId
-    sqlConnectionString: 'Server=tcp:${sqlServer.outputs.serverFqdn},1433;Initial Catalog=${sqlDbStg.outputs.databaseName};User ID=${sqlAdminLogin};Password=${sqlAdminPassword};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'
-    allowSecretWrite: true  // CI/CD writes PR connection strings into the staging KV
   }
 }
 
@@ -116,7 +121,7 @@ module storage 'modules/storage.bicep' = {
   name: 'storage'
   scope: rg
   params: {
-    name: 'st${prefix}${uniqueSuffix}'
+    name: 'st${prefix}${take(uniqueSuffix, 12)}'
     location: location
     tags: tags
     managedIdentityPrincipalId: identity.outputs.principalId
@@ -145,8 +150,8 @@ module appService 'modules/app-service.bicep' = {
     planSku: appServicePlanSku
     managedIdentityId: identity.outputs.resourceId
     managedIdentityClientId: identity.outputs.clientId
-    prodKeyVaultName: kvProd.outputs.name
-    stagingKeyVaultName: kvStg.outputs.name
+    prodSqlConnectionString: sqlDbProd.outputs.connectionString
+    stagingSqlConnectionString: sqlDbStg.outputs.connectionString
     appConfigurationEndpoint: appConfiguration.outputs.endpoint
     corsAllowedOrigins: 'https://${staticWebApp.outputs.defaultHostname}'
   }

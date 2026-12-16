@@ -30,6 +30,9 @@
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Diagnostics.HealthChecks.EntityFrameworkCore" Version="11.0.0" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.SqlServer" Version="11.0.0" />
+    <!-- Microsoft Entra sign-in to Azure SQL (Authentication=Active Directory Default). SqlClient 7 moved it out of
+         its core package. Keep this at the SqlClient version that EF Core resolves (see obj/project.assets.json). -->
+    <PackageVersion Include="Microsoft.Data.SqlClient.Extensions.Azure" Version="7.1.1" />
     <!-- Test -->
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageVersion Include="Shouldly" Version="4.3.0" />

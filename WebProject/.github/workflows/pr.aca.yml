@@ -10,6 +10,11 @@ permissions:
   pull-requests: write
   statuses: write
 
+# One run at a time for each pull request, so a teardown never runs while a deployment still makes resources.
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 env:
   SLOT: pr${{ github.event.pull_request.number }}
   DB: sqldb-webprojectazureprefix-pr${{ github.event.pull_request.number }}
@@ -18,7 +23,8 @@ env:
 jobs:
   deploy:
     name: Deploy PR environment
-    if: github.event.action != 'closed'
+    # Not for forks: their code must not run with access to Azure.
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -61,18 +67,18 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
 
       - name: Build and push PR image
         run: |
-          az acr login --name crwebprojectazureprefix
+          az acr login --name crwebprojectazureprefixstaging
           docker build \
             -f WebProject.Api/Dockerfile \
-            -t crwebprojectazureprefix.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }} \
+            -t crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }} \
             .
-          docker push crwebprojectazureprefix.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }}
+          docker push crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }}
 
       - name: Sync shared + staging config and bootstrap PR feature flags
         run: |
@@ -94,65 +100,33 @@ jobs:
 
       - name: Create PR database
         run: |
-          SQL_SERVER=$(az sql server list -g rg-webprojectazureprefix --query "[0].name" -o tsv)
-          SQL_LOCATION=$(az sql server list -g rg-webprojectazureprefix --query "[0].location" -o tsv)
-          az deployment group create \
-            --resource-group rg-webprojectazureprefix \
+          SQL_SERVER=$(az sql server list -g rg-webprojectazureprefix-staging --query "[0].name" -o tsv)
+          SQL_LOCATION=$(az sql server list -g rg-webprojectazureprefix-staging --query "[0].location" -o tsv)
+          PR_CONN=$(az deployment group create \
+            --resource-group rg-webprojectazureprefix-staging \
             --template-file infra/modules/sql-database.bicep \
             --parameters \
                 serverName="${SQL_SERVER}" \
                 databaseName=${{ env.DB }} \
                 location="${SQL_LOCATION}" \
-                "tags={\"pr\":\"${{ github.event.pull_request.number }}\",\"managedBy\":\"bicep\"}" \
-            --mode Incremental
-
-      - name: Build and store PR connection string
-        run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv)
-          STG_CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" --name sql-connection-string \
-            --query value -o tsv)
-          PR_CONN="${STG_CONN/sqldb-webprojectazureprefix-stg/${{ env.DB }}}"
-          if [ "${PR_CONN}" = "${STG_CONN}" ]; then
-            echo "ERROR: connection string substitution failed — 'sqldb-webprojectazureprefix-stg' not found in staging connection string"
-            exit 1
-          fi
-          echo "::add-mask::${PR_CONN}"
-          az_retry az keyvault secret set \
-            --vault-name "${KV}" \
-            --name "sql-connection-string-${{ env.SLOT }}" \
-            --value "${PR_CONN}" \
-            --output none
-          KV_URI=$(az_retry az keyvault show --name "${KV}" --query properties.vaultUri -o tsv | sed 's|/$||')
-          echo "KV=${KV}" >> $GITHUB_ENV
-          echo "KV_URI=${KV_URI}" >> $GITHUB_ENV
+                "tags={\"pr\":\"${{ github.event.pull_request.number }}\",\"project\":\"WebProject\",\"environment\":\"staging\",\"managedBy\":\"bicep\"}" \
+            --mode Incremental \
+            --query properties.outputs.connectionString.value -o tsv)
+          # It holds no password: the app and this job sign in with Microsoft Entra.
+          echo "PR_CONN=${PR_CONN}" >> $GITHUB_ENV
 
       # ── Migrate PR database ────────────────────────────────────────────────
 
+      # Sign in again: az asks for its Azure SQL token only now, and GitHub's sign-in token from the first login is
+      # valid for about 5 minutes (AADSTS700024, https://github.com/Azure/login/issues/372).
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
+
       - name: Run migrations against PR database
         run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          PR_CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" \
-            --name "sql-connection-string-${{ env.SLOT }}" \
-            --query value -o tsv)
-          echo "::add-mask::${PR_CONN}"
           DOTNET_ENVIRONMENT=Staging \
           ConnectionStrings__appdb="${PR_CONN}" \
           dotnet ./publish/migration/WebProject.MigrationService.dll \
@@ -162,21 +136,19 @@ jobs:
 
       - name: Get managed identity details
         run: |
-          MI_ID=$(az identity show -g rg-webprojectazureprefix --name id-webprojectazureprefix --query id -o tsv)
-          MI_CLIENT_ID=$(az identity show -g rg-webprojectazureprefix --name id-webprojectazureprefix --query clientId -o tsv)
-          APPCONFIG_ENDPOINT=$(az appconfig list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].endpoint | [0]" -o tsv)
+          MI_ID=$(az identity show -g rg-webprojectazureprefix-staging --name id-webprojectazureprefix-staging --query id -o tsv)
+          MI_CLIENT_ID=$(az identity show -g rg-webprojectazureprefix-staging --name id-webprojectazureprefix-staging --query clientId -o tsv)
+          APPCONFIG_ENDPOINT=$(az appconfig list -g rg-webprojectazureprefix-staging \
+            --query "[0].endpoint" -o tsv)
           echo "MI_ID=${MI_ID}" >> $GITHUB_ENV
           echo "MI_CLIENT_ID=${MI_CLIENT_ID}" >> $GITHUB_ENV
           echo "APPCONFIG_ENDPOINT=${APPCONFIG_ENDPOINT}" >> $GITHUB_ENV
 
       - name: Create or update PR Container App
         run: |
-          PR_SECRET_URI="${KV_URI}/secrets/sql-connection-string-${{ env.SLOT }}"
-
           PROVISIONING_STATE=$(az containerapp show \
             --name ${{ env.APP_NAME }} \
-            --resource-group rg-webprojectazureprefix \
+            --resource-group rg-webprojectazureprefix-staging \
             --query "properties.provisioningState" -o tsv 2>/dev/null || echo "NotFound")
           echo "Provisioning state: ${PROVISIONING_STATE}"
 
@@ -184,7 +156,7 @@ jobs:
             echo "Container App is in Failed state — deleting before recreating"
             az containerapp delete \
               --name ${{ env.APP_NAME }} \
-              --resource-group rg-webprojectazureprefix \
+              --resource-group rg-webprojectazureprefix-staging \
               --yes
             PROVISIONING_STATE="NotFound"
           fi
@@ -193,35 +165,34 @@ jobs:
             # Update existing (synchronize event)
             az containerapp registry set \
               --name ${{ env.APP_NAME }} \
-              --resource-group rg-webprojectazureprefix \
-              --server crwebprojectazureprefix.azurecr.io \
+              --resource-group rg-webprojectazureprefix-staging \
+              --server crwebprojectazureprefixstaging.azurecr.io \
               --identity "${MI_ID}" \
               --output none
             az containerapp update \
               --name ${{ env.APP_NAME }} \
-              --resource-group rg-webprojectazureprefix \
-              --image crwebprojectazureprefix.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }} \
+              --resource-group rg-webprojectazureprefix-staging \
+              --image crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }} \
               --output none
           else
             # Create new (opened/reopened/post-delete event)
             az containerapp create \
               --name ${{ env.APP_NAME }} \
-              --resource-group rg-webprojectazureprefix \
-              --environment env-webprojectazureprefix-stg \
-              --image crwebprojectazureprefix.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }} \
+              --resource-group rg-webprojectazureprefix-staging \
+              --environment env-webprojectazureprefix-staging \
+              --image crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ env.SLOT }}-${{ github.sha }} \
               --user-assigned "${MI_ID}" \
-              --registry-server crwebprojectazureprefix.azurecr.io \
+              --registry-server crwebprojectazureprefixstaging.azurecr.io \
               --registry-identity "${MI_ID}" \
               --min-replicas 0 \
               --max-replicas 3 \
               --ingress external \
               --target-port 8080 \
-              --secrets "sql-connection-string=keyvaultref:${PR_SECRET_URI},identityref:${MI_ID}" \
               --env-vars \
                 "ASPNETCORE_ENVIRONMENT=Staging" \
                 "AZURE_CLIENT_ID=${MI_CLIENT_ID}" \
                 "AppConfiguration__Endpoint=${APPCONFIG_ENDPOINT}" \
-                "ConnectionStrings__appdb=secretref:sql-connection-string" \
+                "ConnectionStrings__appdb=${PR_CONN}" \
                 "SLOT_NAME=${{ env.SLOT }}" \
               --output none
           fi
@@ -231,7 +202,7 @@ jobs:
         run: |
           FQDN=$(az containerapp show \
             --name ${{ env.APP_NAME }} \
-            --resource-group rg-webprojectazureprefix \
+            --resource-group rg-webprojectazureprefix-staging \
             --query "properties.configuration.ingress.fqdn" -o tsv)
           echo "fqdn=${FQDN}" >> $GITHUB_OUTPUT
           echo "url=https://${FQDN}" >> $GITHUB_OUTPUT
@@ -255,12 +226,12 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }
           TOKEN=$(az_retry az staticwebapp secrets list \
-            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
+            --name swa-webprojectazureprefix-staging --resource-group rg-webprojectazureprefix-staging \
             --query properties.apiKey -o tsv)
           echo "::add-mask::${TOKEN}"
           echo "SWA_TOKEN=${TOKEN}" >> $GITHUB_ENV
@@ -280,7 +251,7 @@ jobs:
           SWA_URL="${{ steps.swa_deploy.outputs.static_web_app_url }}"
           az containerapp update \
             --name ${{ env.APP_NAME }} \
-            --resource-group rg-webprojectazureprefix \
+            --resource-group rg-webprojectazureprefix-staging \
             --set-env-vars "Cors__AllowedOrigins=${SWA_URL}" \
             --output none
 
@@ -314,19 +285,19 @@ jobs:
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
             echo "- **ACA create/update failed**: transient Azure issue — re-run the job" >> $GITHUB_STEP_SUMMARY
             echo "- **AppConfig unavailable**: transient Azure outage — re-run the job" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Cannot sign in to Azure SQL**: the managed identity must be in the SQL admin group — run infra/deploy.sh" >> $GITHUB_STEP_SUMMARY
           fi
 
   teardown:
     name: Teardown PR environment
-    if: github.event.action == 'closed'
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
 
       - uses: actions/checkout@v7
 
@@ -339,42 +310,26 @@ jobs:
         run: |
           az containerapp delete \
             --name ${{ env.APP_NAME }} \
-            --resource-group rg-webprojectazureprefix \
+            --resource-group rg-webprojectazureprefix-staging \
             --yes || true
 
-      - name: Get SWA deployment token
+      - name: Delete SWA PR preview
         run: |
-          TOKEN=$(az staticwebapp secrets list \
-            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
-            --query properties.apiKey -o tsv)
-          echo "::add-mask::${TOKEN}"
-          echo "SWA_TOKEN=${TOKEN}" >> $GITHUB_ENV
-
-      - name: Close SWA PR preview
-        uses: azure/static-web-apps-deploy@v1
-        with:
-          azure_static_web_apps_api_token: ${{ env.SWA_TOKEN }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          action: close
+          # By name: the preview is the named environment that the deploy job made.
+          az staticwebapp environment delete \
+            --name swa-webprojectazureprefix-staging \
+            --resource-group rg-webprojectazureprefix-staging \
+            --environment-name ${{ env.SLOT }} \
+            --yes || true
 
       - name: Delete PR database
         run: |
-          SQL_SERVER=$(az sql server list -g rg-webprojectazureprefix --query "[0].name" -o tsv)
+          SQL_SERVER=$(az sql server list -g rg-webprojectazureprefix-staging --query "[0].name" -o tsv)
           az sql db delete \
-            --resource-group rg-webprojectazureprefix \
+            --resource-group rg-webprojectazureprefix-staging \
             --server "${SQL_SERVER}" \
             --name ${{ env.DB }} \
             --yes || true
-
-      - name: Delete PR connection string secret
-        run: |
-          KV=$(az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv) || true
-          if [ -n "${KV}" ]; then
-            az keyvault secret delete \
-              --vault-name "${KV}" \
-              --name "sql-connection-string-${{ env.SLOT }}" || true
-          fi
 
       - name: Write job summary
         if: always()

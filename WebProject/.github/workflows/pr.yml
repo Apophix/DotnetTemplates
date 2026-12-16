@@ -10,6 +10,11 @@ permissions:
   pull-requests: write
   statuses: write
 
+# One run at a time for each pull request, so a teardown never runs while a deployment still makes resources.
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 env:
   SLOT: pr${{ github.event.pull_request.number }}
   DB: sqldb-webprojectazureprefix-pr${{ github.event.pull_request.number }}
@@ -17,7 +22,8 @@ env:
 jobs:
   deploy:
     name: Deploy PR environment
-    if: github.event.action != 'closed'
+    # Not for forks: their code must not run with access to Azure.
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -78,9 +84,9 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sync shared + staging config and bootstrap PR feature flags
         run: |
@@ -105,48 +111,33 @@ jobs:
           SQL_SERVER=$(az sql server list -g rg-webprojectazureprefix --query "[0].name" -o tsv)
           SQL_LOCATION=$(az sql server list -g rg-webprojectazureprefix --query "[0].location" -o tsv)
           echo "SQL server: ${SQL_SERVER} (${SQL_LOCATION})"
-          az deployment group create \
+          PR_CONN=$(az deployment group create \
             --resource-group rg-webprojectazureprefix \
             --template-file infra/modules/sql-database.bicep \
             --parameters \
                 serverName="${SQL_SERVER}" \
                 databaseName=${{ env.DB }} \
                 location="${SQL_LOCATION}" \
-                "tags={\"pr\":\"${{ github.event.pull_request.number }}\",\"managedBy\":\"bicep\"}" \
-            --mode Incremental
-
-      - name: Build and store PR connection string
-        run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv)
-          # Derive the PR connection string from the staging one (same server
-          # and credentials, just a different database name).
-          STG_CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" --name sql-connection-string \
-            --query value -o tsv)
-          PR_CONN="${STG_CONN/sqldb-webprojectazureprefix-stg/${{ env.DB }}}"
-          echo "::add-mask::${PR_CONN}"
+                "tags={\"pr\":\"${{ github.event.pull_request.number }}\",\"project\":\"WebProject\",\"environment\":\"staging\",\"managedBy\":\"bicep\"}" \
+            --mode Incremental \
+            --query properties.outputs.connectionString.value -o tsv)
+          # It holds no password: the app and this job sign in with Microsoft Entra.
           echo "PR_CONN=${PR_CONN}" >> $GITHUB_ENV
-          az_retry az keyvault secret set \
-            --vault-name "${KV}" \
-            --name "sql-connection-string-${{ env.SLOT }}" \
-            --value "${PR_CONN}" \
-            --output none
 
       # ── Migrate PR database ────────────────────────────────────────────────
+
+      # Sign in again: az asks for its Azure SQL token only now, and GitHub's sign-in token from the first login is
+      # valid for about 5 minutes (AADSTS700024, https://github.com/Azure/login/issues/372).
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Run migrations against PR database
         run: |
           DOTNET_ENVIRONMENT=Staging \
-          ConnectionStrings__appdb="${{ env.PR_CONN }}" \
+          ConnectionStrings__appdb="${PR_CONN}" \
           dotnet ./publish/migration/WebProject.MigrationService.dll \
             --contentRoot "$PWD/publish/migration"  # load the published appsettings*.json, not files in the repo root
 
@@ -158,7 +149,7 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }
@@ -183,12 +174,10 @@ jobs:
             --identities "$MI_ID" \
             --output none
 
-          # Point this slot at the PR-specific database secret and App Configuration.
+          # Point this slot at the PR database and App Configuration.
           # Cors__AllowedOrigins is set in a separate step after SWA deploys so we
           # can use the actual preview URL from the deployment output rather than
           # trying to predict it (SWA generates URLs that don't match the slot name).
-          KV=$(az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv)
           APPCONFIG_ENDPOINT=$(az appconfig list -g rg-webprojectazureprefix --query "[0].endpoint" -o tsv)
           for i in {1..6}; do
             az webapp config appsettings set \
@@ -196,7 +185,7 @@ jobs:
               --name app-webprojectazureprefix-api \
               --slot ${{ env.SLOT }} \
               --settings \
-                  "ConnectionStrings__appdb=@Microsoft.KeyVault(VaultName=${KV};SecretName=sql-connection-string-${{ env.SLOT }})" \
+                  "ConnectionStrings__appdb=${PR_CONN}" \
                   "AppConfiguration__Endpoint=${APPCONFIG_ENDPOINT}" \
                   "ASPNETCORE_ENVIRONMENT=Staging" \
                   "SLOT_NAME=${{ env.SLOT }}" \
@@ -223,7 +212,7 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }
@@ -287,19 +276,19 @@ jobs:
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
             echo "- **Slot 409 Conflict**: slot is still processing a previous operation — the retry loop should handle this; if it persists, check Azure portal for stuck operations" >> $GITHUB_STEP_SUMMARY
             echo "- **AppConfig unavailable**: transient Azure outage — re-run the job" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Cannot sign in to Azure SQL**: the managed identity must be in the SQL admin group — run infra/deploy.sh" >> $GITHUB_STEP_SUMMARY
           fi
 
   teardown:
     name: Teardown PR environment
-    if: github.event.action == 'closed'
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - uses: actions/checkout@v7
 
@@ -315,20 +304,14 @@ jobs:
             --name app-webprojectazureprefix-api \
             --slot ${{ env.SLOT }} || true
 
-      - name: Get SWA deployment token
+      - name: Delete SWA PR preview
         run: |
-          TOKEN=$(az staticwebapp secrets list \
-            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
-            --query properties.apiKey -o tsv)
-          echo "::add-mask::${TOKEN}"
-          echo "SWA_TOKEN=${TOKEN}" >> $GITHUB_ENV
-
-      - name: Close SWA PR preview
-        uses: azure/static-web-apps-deploy@v1
-        with:
-          azure_static_web_apps_api_token: ${{ env.SWA_TOKEN }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          action: close
+          # By name: the preview is the named environment that the deploy job made.
+          az staticwebapp environment delete \
+            --name swa-webprojectazureprefix \
+            --resource-group rg-webprojectazureprefix \
+            --environment-name ${{ env.SLOT }} \
+            --yes || true
 
       - name: Delete PR database
         run: |
@@ -338,14 +321,6 @@ jobs:
             --server "${SQL_SERVER}" \
             --name ${{ env.DB }} \
             --yes || true
-
-      - name: Delete PR connection string secret
-        run: |
-          KV=$(az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv)
-          az keyvault secret delete \
-            --vault-name "${KV}" \
-            --name "sql-connection-string-${{ env.SLOT }}" || true
 
       - name: Write job summary
         if: always()
@@ -357,5 +332,4 @@ jobs:
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
             echo "- **Slot 409 Conflict**: slot is still processing a previous operation — the retry loop should handle this; if it persists, check Azure portal for stuck operations" >> $GITHUB_STEP_SUMMARY
             echo "- **AppConfig unavailable**: transient Azure outage — re-run the job" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
           fi

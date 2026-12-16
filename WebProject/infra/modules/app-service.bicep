@@ -10,7 +10,7 @@ param location string
 @description('Resource tags.')
 param tags object
 
-@description('App Service Plan SKU. Must be Standard or Premium to support deployment slots.')
+@description('App Service Plan SKU. Must support deployment slots (Standard or Premium).')
 param planSku object
 
 @description('Resource ID of the user-assigned managed identity.')
@@ -19,24 +19,17 @@ param managedIdentityId string
 @description('Client ID of the user-assigned managed identity.')
 param managedIdentityClientId string
 
-@description('Key Vault name for the production slot.')
-param prodKeyVaultName string
+@description('SQL connection string for the production slot. It holds no password: the app signs in as its managed identity.')
+param prodSqlConnectionString string
 
-@description('Key Vault name for the staging slot (and all ephemeral PR slots).')
-param stagingKeyVaultName string
+@description('SQL connection string for the staging slot.')
+param stagingSqlConnectionString string
 
 @description('App Configuration endpoint URL.')
 param appConfigurationEndpoint string
 
 @description('CORS allowed origins for the API (comma-separated). Bicep sets the production Static Web App URL; the deploy workflow adds the staging SWA URL.')
 param corsAllowedOrigins string
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-func kvRef(vaultName string, secretName string) string =>
-  '@Microsoft.KeyVault(VaultName=${vaultName};SecretName=${secretName})'
 
 // Settings shared by every slot
 var commonSettings = [
@@ -49,13 +42,13 @@ var commonSettings = [
 // Settings that vary per slot — marked sticky so they survive a swap
 var prodApiSettings = concat(commonSettings, [
   { name: 'ASPNETCORE_ENVIRONMENT', value: 'Production' }
-  { name: 'ConnectionStrings__appdb', value: kvRef(prodKeyVaultName, 'sql-connection-string') }
+  { name: 'ConnectionStrings__appdb', value: prodSqlConnectionString }
   { name: 'AppConfiguration__Endpoint', value: appConfigurationEndpoint }
 ])
 
 var stagingApiSettings = concat(commonSettings, [
   { name: 'ASPNETCORE_ENVIRONMENT', value: 'Staging' }
-  { name: 'ConnectionStrings__appdb', value: kvRef(stagingKeyVaultName, 'sql-connection-string') }
+  { name: 'ConnectionStrings__appdb', value: stagingSqlConnectionString }
   { name: 'AppConfiguration__Endpoint', value: appConfigurationEndpoint }
 ])
 
@@ -88,7 +81,7 @@ resource plan 'Microsoft.Web/serverfarms@2023-12-01' = {
 resource apiApp 'Microsoft.Web/sites@2023-12-01' = {
   name: apiAppName
   location: location
-  tags: tags
+  tags: union(tags, { environment: 'production' })
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: { '${managedIdentityId}': {} }

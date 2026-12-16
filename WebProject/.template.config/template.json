@@ -9,6 +9,10 @@
     "type": "solution"
   },
   "sourceName": "WebProject",
+  "guids": [
+    "790a0add-d2e3-4639-a497-d5a60054667e",
+    "cb54616e-252f-4015-b5b9-dc3bd4da57e7"
+  ],
   "symbols": {
     "UseAzureAppServiceInfra": {
       "type": "parameter",
@@ -19,20 +23,20 @@
     "UseAzureContainerInfra": {
       "type": "parameter",
       "datatype": "bool",
-      "description": "Include Azure Container Apps infrastructure (Bicep IaC, GitHub Actions CI/CD, config sync scripts, bootstrap scripts). Mutually exclusive with UseAzureAppServiceInfra.",
+      "description": "Include Azure Container Apps infrastructure (Bicep IaC, GitHub Actions CI/CD, config sync scripts). Mutually exclusive with UseAzureAppServiceInfra.",
       "defaultValue": "false"
     },
     "AzureResourcePrefix": {
       "type": "parameter",
       "datatype": "string",
-      "description": "Short lowercase alphanumeric prefix for Azure resource names (3-10 chars, e.g. 'myapp'). Only used when UseAzureAppServiceInfra or UseAzureContainerInfra is true.",
+      "description": "Short lowercase alphanumeric prefix for Azure resource names (3-10 chars, e.g. 'myapp'). Choose a distinctive one: some names, such as the SQL server's, must be unique in all of Azure. Only used when UseAzureAppServiceInfra or UseAzureContainerInfra is true.",
       "defaultValue": "myapp",
       "replaces": "webprojectazureprefix"
     },
     "AzureSubscriptionId": {
       "type": "parameter",
       "datatype": "string",
-      "description": "Azure subscription ID that the infra scripts deploy to. If you omit it, the scripts stop until you set it. Only used when UseAzureAppServiceInfra or UseAzureContainerInfra is true.",
+      "description": "Azure subscription ID that infra/deploy.sh deploys to. If you omit it, the script stops until you set it. Only used when UseAzureAppServiceInfra or UseAzureContainerInfra is true.",
       "defaultValue": "your-azure-subscription-id",
       "replaces": "your-azure-subscription-id"
     }
@@ -41,8 +45,6 @@
     {
       "rename": {
         "infra/main.aca.bicep": "infra/main.bicep",
-        "infra/main.aca.bicepparam": "infra/main.bicepparam",
-        "infra/deploy.aca.ps1": "infra/deploy.ps1",
         "infra/deploy.aca.sh": "infra/deploy.sh",
         "infra/README.aca.md": "infra/README.md",
         ".github/workflows/deploy.aca.yml": ".github/workflows/deploy.yml",
@@ -78,18 +80,15 @@
           "condition": "(!UseAzureContainerInfra)",
           "exclude": [
             "infra/main.aca.bicep",
-            "infra/main.aca.bicepparam",
-            "infra/deploy.aca.ps1",
+            "infra/staging.bicepparam",
+            "infra/production.bicepparam",
             "infra/deploy.aca.sh",
-            "infra/bootstrap.ps1",
-            "infra/bootstrap.sh",
             "infra/README.aca.md",
             "infra/modules/aca-app.bicep",
             "infra/modules/aca-environment.bicep",
             "infra/modules/container-registry.bicep",
             ".github/workflows/deploy.aca.yml",
             ".github/workflows/pr.aca.yml",
-            ".github/workflows/infra.yml",
             "config/sync-appconfig.aca.sh",
             "WebProject.Api/Dockerfile",
             ".dockerignore"
@@ -100,7 +99,6 @@
           "exclude": [
             "infra/main.bicep",
             "infra/main.bicepparam",
-            "infra/deploy.ps1",
             "infra/deploy.sh",
             "infra/README.md",
             "infra/modules/app-service.bicep",

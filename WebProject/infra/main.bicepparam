@@ -1,16 +1,13 @@
 using './main.bicep'
 
 param location = 'centralus'
-
 param staticWebAppLocation = 'centralus'
 
-param sqlAdminLogin = 'sqladmin'
+// The cheapest Linux plan with deployment slots. It allows 20 slots, so many pull requests can be open at once.
+// S1 cost more in Central US in December 2026, and allows 5. Scale up to P1v3 when the app needs more.
+param appServicePlanSku = { name: 'P0v3', tier: 'PremiumV3', capacity: 1 }
 
-// App Service Plan SKU — must be Standard or Premium for slot support.
-// S1 is sufficient to start; scale up to P1v3/P2v3 when needed.
-param appServicePlanSku = { name: 'S1', tier: 'Standard', capacity: 1 }
-
-// sqlAdminPassword must be passed at deploy time:
-//   ./infra/deploy.ps1
-// or
-//   ./infra/deploy.sh
+// deploy.sh sets these. They are names and IDs, not secrets.
+param sqlAdminGroupName = readEnvironmentVariable('SQL_ADMIN_GROUP_NAME')
+param sqlAdminGroupObjectId = readEnvironmentVariable('SQL_ADMIN_GROUP_ID')
+param githubSubjectPrefix = readEnvironmentVariable('GITHUB_SUBJECT_PREFIX')

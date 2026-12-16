@@ -25,8 +25,8 @@ param aspnetcoreEnvironment string
 @description('App Configuration endpoint URL.')
 param appConfigurationEndpoint string
 
-@description('Key Vault URI for the SQL connection string secret (versionless).')
-param sqlConnectionStringSecretUri string
+@description('SQL connection string. It holds no password: the app signs in as its managed identity.')
+param sqlConnectionString string
 
 @description('ACR login server, e.g. crprefix.azurecr.io. Used for managed-identity image pulls.')
 param acrLoginServer string
@@ -47,6 +47,9 @@ param maxReplicas int = 3
 @allowed(['Single', 'Multiple'])
 param revisionMode string = 'Single'
 
+// A new app starts with a public placeholder image that has no /health or /alive. Azure then uses its TCP probes.
+var isApiImage = startsWith(containerImage, '${acrLoginServer}/')
+
 resource app 'Microsoft.App/containerApps@2024-03-01' = {
   name: name
   location: location
@@ -66,17 +69,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         targetPort: 8080
         transport: 'http'
         allowInsecure: false
+        // deploy.yml pins traffic to one revision. This sends it to the revision that this deployment makes.
+        traffic: [{ latestRevision: true, weight: 100 }]
       }
       registries: [
         {
           server: acrLoginServer
-          identity: managedIdentityId
-        }
-      ]
-      secrets: [
-        {
-          name: 'sql-connection-string'
-          keyVaultUrl: sqlConnectionStringSecretUri
           identity: managedIdentityId
         }
       ]
@@ -91,34 +89,36 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'ASPNETCORE_ENVIRONMENT', value: aspnetcoreEnvironment }
               { name: 'AZURE_CLIENT_ID', value: managedIdentityClientId }
               { name: 'AppConfiguration__Endpoint', value: appConfigurationEndpoint }
-              { name: 'ConnectionStrings__appdb', secretRef: 'sql-connection-string' }
+              { name: 'ConnectionStrings__appdb', value: sqlConnectionString }
             ],
             corsAllowedOrigins != '' ? [{ name: 'Cors__AllowedOrigins', value: corsAllowedOrigins }] : []
           )
-          probes: [
-            {
-              type: 'Readiness'
-              httpGet: {
-                path: '/health'
-                port: 8080
-                scheme: 'HTTP'
-              }
-              initialDelaySeconds: 5
-              periodSeconds: 10
-              failureThreshold: 6
-            }
-            {
-              type: 'Liveness'
-              httpGet: {
-                path: '/alive'
-                port: 8080
-                scheme: 'HTTP'
-              }
-              initialDelaySeconds: 10
-              periodSeconds: 30
-              failureThreshold: 3
-            }
-          ]
+          probes: isApiImage
+            ? [
+                {
+                  type: 'Readiness'
+                  httpGet: {
+                    path: '/health'
+                    port: 8080
+                    scheme: 'HTTP'
+                  }
+                  initialDelaySeconds: 5
+                  periodSeconds: 10
+                  failureThreshold: 6
+                }
+                {
+                  type: 'Liveness'
+                  httpGet: {
+                    path: '/alive'
+                    port: 8080
+                    scheme: 'HTTP'
+                  }
+                  initialDelaySeconds: 10
+                  periodSeconds: 30
+                  failureThreshold: 3
+                }
+              ]
+            : []
           resources: {
             cpu: any(json('0.5'))
             memory: '1Gi'

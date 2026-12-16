@@ -1,41 +1,32 @@
 # WebProject Infrastructure
 
-Azure infrastructure for WebProject, defined entirely in Bicep at subscription scope. A single deployment creates and manages every Azure resource the application needs.
+Azure infrastructure for WebProject, defined in Bicep. Each environment is one deployment stack at subscription scope, which owns one resource group.
 
 ## Architecture overview
 
 ```
 Subscription
-└── rg-webprojectazureprefix
-    ├── id-webprojectazureprefix                    Managed identity (shared by all resources)
-    ├── sql-webprojectazureprefix                   SQL logical server
-    │   ├── sqldb-webprojectazureprefix-prod        Production database
-    │   └── sqldb-webprojectazureprefix-stg         Staging database
-    ├── kv-webprojectazureprefix-prod-<suffix>      Key Vault — production secrets only
-    ├── kv-webprojectazureprefix-stg-<suffix>       Key Vault — staging + ephemeral PR secrets
-    ├── stwebprojectazureprefix<suffix>             Storage account
-    ├── appconfig-webprojectazureprefix-<suffix>    App Configuration — staging store
-    ├── appconfig-webprojectazureprefix-prod-<suffix> App Configuration — production store
-    ├── crwebprojectazureprefix                     Container Registry (Basic SKU)
-    ├── env-webprojectazureprefix-prod              ACA Managed Environment (production)
-    │   └── app-webprojectazureprefix-api           Container App (prod, multiple-revision)
-    ├── env-webprojectazureprefix-stg               ACA Managed Environment (staging)
-    │   └── app-webprojectazureprefix-api-stg       Container App (staging, min 0 replicas)
-    └── swa-webprojectazureprefix                   Static Web App (React SPA)
+├── stack-webprojectazureprefix-staging      → rg-webprojectazureprefix-staging
+└── stack-webprojectazureprefix-production   → rg-webprojectazureprefix-production
+
+rg-webprojectazureprefix-<environment>
+├── id-webprojectazureprefix-<environment>                  Managed identity: the API runs as it, GitHub Actions signs in as it
+├── sql-webprojectazureprefix-<environment>                 SQL logical server (Microsoft Entra sign-in only)
+│   └── sqldb-webprojectazureprefix-<environment>           Database
+├── kv-webprojectazureprefix-<stg|prod>-<suffix>            Key Vault
+├── stwebprojectazureprefix<suffix>                         Storage account
+├── appconfig-webprojectazureprefix-<environment>-<suffix>  App Configuration
+├── crwebprojectazureprefix<environment>                    Container Registry (Basic)
+├── env-webprojectazureprefix-<environment>                 Container Apps environment
+│   └── app-webprojectazureprefix-api-<environment>         Container App
+└── swa-webprojectazureprefix-<environment>                 Static Web App (React SPA)
 ```
 
-All resources carry `project: WebProject` and `managedBy: bicep` tags.
+Every resource has the tags `project`, `environment` and `managedBy`.
 
-## Two App Configuration stores
+The environments share nothing. Each has its own identity, which has no access to the other environment. Pull requests can sign in to staging only. A release copies the tested image from the staging registry to the production registry.
 
-Unlike the App Service flavor, the container infrastructure uses **two App Configuration stores** to enforce a hard boundary between production and staging writes:
-
-| Store | Tag | Used by |
-|---|---|---|
-| `appconfig-webprojectazureprefix-<suffix>` | `environment: staging` | Staging Container App, all PR Container Apps, CI/CD writes |
-| `appconfig-webprojectazureprefix-prod-<suffix>` | `environment: production` | Production Container App only |
-
-`sync-appconfig.sh` resolves the correct store by tag — production scope targets the production store, all other scopes target the staging store.
+Staging scales to zero. Production keeps one API replica, so users never wait for a cold start.
 
 ## Deployment flow
 
@@ -43,50 +34,41 @@ Unlike the App Service flavor, the container infrastructure uses **two App Confi
 flowchart TD
     PR[Pull Request opened/updated]
     MAIN[Merge to main]
-    INFRA[Push to infra/**]
-
-    subgraph infra_workflow[infra.yml]
-        I1[Preserve current container images]
-        I2[Compile + deploy Bicep stack]
-        I1 --> I2
-    end
 
     subgraph pr_workflow[pr.yml]
         B1[Build + test]
-        P1[Build & push Docker image to ACR]
+        P1[Build & push Docker image to staging ACR]
         P2[Create PR database]
-        P3[Store connection string in kv-stg]
         P4[Migrate PR database]
         P5[Create/update PR Container App]
         P6[Build frontend with PR API URL]
         P7[Deploy frontend → SWA preview]
         P8[Post preview URLs to PR]
-        B1 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7 --> P8
+        B1 --> P1 --> P2 --> P4 --> P5 --> P6 --> P7 --> P8
     end
 
     subgraph deploy_workflow[deploy.yml]
         B2[Build + test]
-        D0[Build & push Docker image to ACR]
+        D0[Build & push Docker image to staging ACR]
         DS[Migrate + seed staging database]
         D1[Deploy image → staging Container App]
-        D2[Deploy frontend → SWA staging]
+        D2[Deploy frontend → staging SWA]
         D3[Smoke test staging — 30 attempts]
         DM[Migrate production database]
+        DC[Copy image → production ACR]
         D4[Blue-green revision traffic shift]
-        D5[Deploy frontend → SWA production]
-        B2 --> D0 --> DS --> D1 --> D2 --> D3 --> DM --> D4 --> D5
+        D5[Deploy frontend → production SWA]
+        B2 --> D0 --> DS --> D1 --> D2 --> D3 --> DM --> DC --> D4 --> D5
     end
 
     subgraph teardown[pr.yml — on PR close]
         T1[Delete PR AppConfig entries]
         T2[Delete PR Container App]
-        T3[Close SWA PR preview]
+        T3[Delete SWA PR preview]
         T4[Delete PR database]
-        T5[Delete PR KV secret]
-        T1 & T2 & T3 & T4 & T5
+        T1 & T2 & T3 & T4
     end
 
-    INFRA --> infra_workflow
     PR --> pr_workflow
     MAIN --> deploy_workflow
     PR -->|closed| teardown
@@ -95,8 +77,8 @@ flowchart TD
 ## Production deployment — blue-green revision traffic shift
 
 Unlike a slot swap, ACA uses revision traffic weights. The pipeline:
-1. Pins 100% traffic to the current live revision by name
-2. Creates a new revision (new image, `--revision-suffix <sha>`) at 0% traffic
+1. Pins 100% traffic to the revision that serves it now
+2. Creates a new revision (new image, `--revision-suffix <sha>-<run attempt>`) at 0% traffic
 3. Waits for the new revision to reach `Running` state
 4. Shifts 100% traffic to the new revision
 5. Verifies production `/health`
@@ -109,141 +91,105 @@ This avoids any moment where both old and new code share traffic during the shif
 ```
 infra/
   bicepconfig.json            Linter rules
-  main.bicep                  Entry point — subscription scope
-  main.bicepparam             Default parameter values
-  deploy.ps1                  Deploy helper for Windows
-  deploy.sh                   Deploy helper for Linux/macOS
-  bootstrap.ps1               One-time setup for Windows (run before first CI/CD deploy)
-  bootstrap.sh                One-time setup for Linux/macOS
+  main.bicep                  One environment — subscription scope
+  staging.bicepparam          Parameter values for staging
+  production.bicepparam       Parameter values for production
+  deploy.sh                   Sets up, previews and deploys one environment
+  deploy.ps1                  Runs deploy.sh on Windows
   modules/
-    managed-identity.bicep
+    managed-identity.bicep    Identity, its GitHub sign-in (OIDC) and its Contributor role
     sql-server.bicep
-    sql-database.bicep        Reusable — called per database (prod, stg, ephemeral PR)
-    keyvault.bicep            Reusable — instantiated twice (prod, stg)
+    sql-database.bicep        Also used by pr.yml for each PR database
+    keyvault.bicep
     storage.bicep
-    app-configuration.bicep   Reusable — instantiated twice (staging store, prod store)
+    app-configuration.bicep
+    container-registry.bicep
     aca-environment.bicep     ACA Managed Environment + Log Analytics
-    aca-app.bicep             Container App with ingress, secrets, health probes
-    container-registry.bicep  ACR + AcrPush/AcrPull role assignments
+    aca-app.bicep             Container App with ingress and health probes
     static-web-app.bicep      React SPA (Free tier, PR previews built-in)
 
 config/
   appconfig.yaml              All app settings as code; apps.api.* is synced to App Configuration (see README "Configuration as code")
   featureflags.yaml           Feature flag definitions (bootstrap-only)
-  sync-appconfig.sh           Syncs YAML config to Azure App Configuration
-                              (resolves store by environment tag for dual-store support)
+  sync-appconfig.sh           Syncs YAML config to the App Configuration store of one environment
 ```
 
 ## Environments
 
-| Environment | API | Frontend | SQL database | Key Vault | App Config store |
-|---|---|---|---|---|---|
-| Production | `app-webprojectazureprefix-api` | `swa-webprojectazureprefix` (production) | `sqldb-webprojectazureprefix-prod` | `kv-webprojectazureprefix-prod-<suffix>` | `appconfig-webprojectazureprefix-prod-<suffix>` |
-| Staging | `app-webprojectazureprefix-api-stg` | `swa-webprojectazureprefix` (staging) | `sqldb-webprojectazureprefix-stg` | `kv-webprojectazureprefix-stg-<suffix>` | `appconfig-webprojectazureprefix-<suffix>` |
-| Ephemeral PR | `app-webprojectazureprefix-api-prN` | `swa-webprojectazureprefix` PR preview | New database per PR | `kv-webprojectazureprefix-stg-<suffix>` (same) | `appconfig-webprojectazureprefix-<suffix>` (same) |
+| Environment | API | Frontend | SQL database | Key Vault and App Configuration |
+|---|---|---|---|---|
+| Production | `app-webprojectazureprefix-api-production` | `swa-webprojectazureprefix-production` | `sqldb-webprojectazureprefix-production` | Production |
+| Staging | `app-webprojectazureprefix-api-staging` | `swa-webprojectazureprefix-staging` | `sqldb-webprojectazureprefix-staging` | Staging |
+| Pull request N | `app-webprojectazureprefix-api-prN` | `swa-webprojectazureprefix-staging`, preview `prN` | `sqldb-webprojectazureprefix-prN` | Staging |
+
+`pr.yml` makes an environment for each open pull request in the staging resource group, and deletes it when the pull request closes. It does not run for forks. The Free Static Web App allows 3 preview environments, so at most 3 pull requests can have a web preview at once.
 
 ## Authentication — managed identity
 
-A single user-assigned managed identity (`id-webprojectazureprefix`) is used by all Container Apps. Resources grant it access via RBAC:
+Each environment has one managed identity, `id-webprojectazureprefix-<environment>`. Its roles, all in its own resource group:
 
-| Resource | Role granted |
+| Scope | Role granted |
 |---|---|
-| `kv-webprojectazureprefix-prod` | Key Vault Secrets User |
-| `kv-webprojectazureprefix-stg` | Key Vault Secrets User + Secrets Officer |
-| `appconfig-webprojectazureprefix-<suffix>` | App Configuration Data Reader |
-| `appconfig-webprojectazureprefix-prod-<suffix>` | App Configuration Data Reader |
-| `crwebprojectazureprefix` | AcrPush + AcrPull |
-| Storage account | Storage Blob Data Contributor |
+| The resource group | Contributor (for the workflows) |
+| The SQL server | Admin, through the Entra group `sql-admins-webprojectazureprefix-<environment>` |
+| The Key Vault | Key Vault Secrets User |
+| The App Configuration store | App Configuration Data Reader |
+| The Container Registry | AcrPush + AcrPull |
+| The storage account | Storage Blob Data Contributor |
 
 ## Deploying
 
-### Prerequisites
+A person runs `infra/deploy.sh`. No workflow deploys the infrastructure.
 
-- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) with Bicep extension (`az bicep install`)
-- [GitHub CLI](https://cli.github.com) (`gh`)
-- Logged in to both: `az login` and `gh auth login`
+You need the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) with Bicep (`az bicep install`) and the [GitHub CLI](https://cli.github.com), logged in to both (`az login`, `gh auth login`). You must be an **Owner** of the subscription, because the stack assigns roles, and be allowed to create Entra groups. Push the project to GitHub first: the script asks GitHub for the repository's sign-in subject.
 
-### Initial deployment (bootstrap)
+The script deploys to the subscription ID at its top, never to the active `az` subscription. Set it with the `--AzureSubscriptionId` option when you create the project from the template, or edit the script. Each environment has its own line there, so production can use another subscription.
 
-Run once before the first CI/CD push. This registers the required Azure resource providers, deploys the full infrastructure stack, and stores the SQL admin password as a GitHub Actions secret.
+### First deployment
 
-The scripts deploy to the subscription ID at the top of each script, never to the active `az` subscription. Set it with the `--AzureSubscriptionId` option when you create the project from the template, or edit the scripts.
-
-**Windows (PowerShell):**
-```powershell
-./infra/bootstrap.ps1
-```
-
-**Linux/macOS (bash):**
 ```bash
-bash infra/bootstrap.sh
+bash infra/deploy.sh staging --setup     # once: resource providers and the SQL admin group; nothing billable
+bash infra/deploy.sh staging --preview   # show the changes, deploy nothing
+bash infra/deploy.sh staging             # preview, ask, deploy
+
+# then the same for production
 ```
 
-After bootstrap completes, push an empty commit to trigger the first container deployment:
-```bash
-git commit --allow-empty -m "chore: trigger first container deployment"
-git push
-```
+On Windows, run `./infra/deploy.ps1` with the same options. It starts the script in Git Bash.
 
-### Manual re-deploy (after initial bootstrap)
+After the deployment, the script adds the managed identity to the SQL admin group and sets the GitHub variables below. Then push to `main` to release the app. `deploy.yml` needs both environments.
 
-**Windows (PowerShell):**
-```powershell
-./infra/deploy.ps1
-```
+After that first release, run `deploy.sh` once more for each environment. The app starts with a placeholder image that has no health endpoints, so Bicep adds the `/health` and `/alive` probes only now.
 
-**Linux/macOS (bash):**
-```bash
-bash infra/deploy.sh
-```
 
-Both scripts prompt for the SQL admin password. They compile `main.bicep` to ARM JSON, then preview the changes to the `stack-webprojectazureprefix` deployment stack at subscription scope. They apply the changes after you type `deploy`. Use `--yes` or `-Yes` to skip the question.
+### Later changes
 
-> **Warning:** The stack uses `deleteAll`. If you remove or rename a resource in Bicep, the next deployment deletes it and its data. Read the preview first.
+Change the Bicep files, run `--preview`, then deploy. Do not change a managed resource in the portal. The script passes in the image that the API runs now, so a deployment does not reset the app.
 
-The current container images are preserved — the stack passes them back in as parameters to avoid resetting to the hello-world default.
+> **Warning:** The stack uses `deleteAll`. A resource that you remove or rename in Bicep is deleted in Azure, with its data. Read the preview first. To keep the resource, add `--detach` to the preview and to the deployment. A detached resource still costs money.
 
-> **Note:** `infra.yml` handles all subsequent infrastructure changes automatically on push to `main` when `infra/**` files change. Manual re-deploys are only needed outside of CI/CD.
+The pull request databases and APIs are not in the stack. `pr.yml` makes and deletes them.
+
+### Azure SQL sign-in
+
+The SQL server has no SQL logins and no passwords: it accepts Microsoft Entra sign-in only. The members of the Entra group `sql-admins-webprojectazureprefix-<environment>` are its admins. The connection strings say `Authentication=Active Directory Default`, so they are not secrets. The API signs in as its managed identity (through `AZURE_CLIENT_ID`). The workflows run the migrations after `azure/login`, which signs in as the same identity.
+
+To give a person access, add them to the group. They then use any SQL tool with Microsoft Entra sign-in. The server firewall lets in Azure services only, so a person also needs a firewall rule for their IP address.
+
+### Key Vault secrets
+
+The vaults start empty. They hold the secrets that `keyVaultSecret` entries in `config/appconfig.yaml` name. Owner alone gives no access to secrets: to write them, give yourself the role Key Vault Secrets Officer on the vault.
 
 ## CI/CD — GitHub Actions
 
-### Authentication — federated identity (OIDC)
+### Sign-in — federated identity (OIDC)
 
-GitHub Actions authenticates via OIDC federated credentials on the managed identity. No client secrets stored anywhere.
+GitHub Actions signs in to Azure with **federated credentials** on the managed identities. No client secret is stored anywhere. Bicep makes the credentials and gives each identity **Contributor** on its resource group.
 
-**One-time setup** (after bootstrap, before first pipeline run):
+`deploy.sh` sets these repository variables. They are IDs, not secrets:
 
-```bash
-IDENTITY_NAME="id-webprojectazureprefix"
-RG="rg-webprojectazureprefix"
-ORG_REPO="<org>/<repo>"
-
-# Federated credential for main branch deployments
-az identity federated-credential create \
-  --identity-name "$IDENTITY_NAME" \
-  --resource-group "$RG" \
-  --name github-main \
-  --issuer https://token.actions.githubusercontent.com \
-  --subject "repo:${ORG_REPO}:ref:refs/heads/main" \
-  --audiences api://AzureADTokenExchange
-
-# Federated credential for PR environments
-az identity federated-credential create \
-  --identity-name "$IDENTITY_NAME" \
-  --resource-group "$RG" \
-  --name github-prs \
-  --issuer https://token.actions.githubusercontent.com \
-  --subject "repo:${ORG_REPO}:pull_request" \
-  --audiences api://AzureADTokenExchange
-```
-
-The managed identity needs **Contributor** on `rg-webprojectazureprefix` so pipelines can create/delete Container Apps and databases.
-
-**GitHub Actions secrets** (Settings → Secrets):
-
-| Secret | Value |
+| Variable | Value |
 |---|---|
-| `AZURE_CLIENT_ID` | Client ID of `id-webprojectazureprefix` |
-| `AZURE_TENANT_ID` | Azure tenant ID |
-| `AZURE_SUBSCRIPTION_ID` | Azure subscription ID |
-| `AZURE_SQL_ADMIN_PASSWORD` | SQL admin password (set by bootstrap script) |
+| `AZURE_CLIENT_ID_STAGING`, `AZURE_CLIENT_ID_PRODUCTION` | Client ID of the managed identity |
+| `AZURE_TENANT_ID_STAGING`, `AZURE_TENANT_ID_PRODUCTION` | Azure tenant ID |
+| `AZURE_SUBSCRIPTION_ID_STAGING`, `AZURE_SUBSCRIPTION_ID_PRODUCTION` | Azure subscription ID |

@@ -74,7 +74,7 @@ Aspire runs `WebProject.MigrationService` first. The API starts after the migrat
 The connection string name is `appdb` everywhere:
 
 - Locally, Aspire creates the `appdb` database and injects `ConnectionStrings__appdb`.
-- In Azure, Bicep and the workflows set `ConnectionStrings__appdb` from Key Vault.
+- In Azure, Bicep and the workflows set `ConnectionStrings__appdb`. It holds no password: the app signs in to Azure SQL with its managed identity. Each module that uses `UseSqlServer` needs the `Microsoft.Data.SqlClient.Extensions.Azure` package for this, as `Sample.Infrastructure` does.
 
 If you change the name, change it in `AppHost.cs`, `Sample.Infrastructure/Extensions.cs` (`ConnectionStringName`), `infra/`, and `.github/workflows/`.
 
@@ -121,7 +121,7 @@ The template does not choose an identity provider. That is a per-app decision. U
 |------|----------------|----------------|
 | Reference data that every environment needs, Production included (lookup values, default roles) | The module's DbContext | EF Core `HasData` in the entity configuration, so it is part of a migration. For data that `HasData` cannot express, configure **both** `UseSeeding` and `UseAsyncSeeding` on the DbContext options with the same logic. The MigrationService calls `MigrateAsync`, which runs only the async one. |
 | Sample data and test accounts for Development, PR, and staging environments | A class in the module's Infrastructure project that implements `IDevDataSeeder` (`Common.Library.DevSeeder`) | Register it in the module's `Add{Module}Infrastructure()`: `services.AddScoped<IDevDataSeeder, MySeeder>()`. After the migrations, `WebProject.MigrationService` runs every registered seeder in the `Development` and `Staging` environments only. It skips seeders in every other environment. |
-| Environment-specific values for seeders (test account subject ids, emails) | Configuration that the **MigrationService** reads | Non-secret values: `config/appconfig.yaml`, `apps.migrate.<environment>` (for example `development`, `staging`). Secret values: read them from Key Vault in the workflow's "Run migrations" step and pass them as environment variables (for example `TestAccounts__AdminSub=...`), like the connection string. The MigrationService does not load Azure App Configuration, so values stored only there do not reach the seeders. |
+| Environment-specific values for seeders (test account subject ids, emails) | Configuration that the **MigrationService** reads | Non-secret values: `config/appconfig.yaml`, `apps.migrate.<environment>` (for example `development`, `staging`). Secret values: read them from Key Vault in the workflow's "Run migrations" step and pass them as environment variables (for example `TestAccounts__AdminSub=...`), next to the connection string. The MigrationService does not load Azure App Configuration, so values stored only there do not reach the seeders. |
 
 Write seeders so that they can run many times: check if a row exists before you insert it (upsert). The MigrationService runs on every local start and on every deployment.
 

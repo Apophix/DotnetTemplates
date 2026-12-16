@@ -1,7 +1,4 @@
 {
-  "experimentalFeaturesEnabled": {
-    "userDefinedFunctions": true
-  },
   "analyzers": {
     "core": {
       "enabled": true,

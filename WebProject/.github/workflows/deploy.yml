@@ -120,28 +120,15 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Run migrations against staging database
         run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv)
-          CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" --name sql-connection-string \
-            --query value -o tsv)
-          echo "::add-mask::${CONN}"
+          # No password: the job signs in to Azure SQL with its az login.
           DOTNET_ENVIRONMENT=Staging \
-          ConnectionStrings__appdb="${CONN}" \
+          ConnectionStrings__appdb="Server=tcp:sql-webprojectazureprefix.database.windows.net,1433;Initial Catalog=sqldb-webprojectazureprefix-stg;Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;" \
           dotnet ./migration/WebProject.MigrationService.dll \
             --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
 
@@ -153,7 +140,7 @@ jobs:
           else
             echo "## ❌ Migrate staging database failed" >> $GITHUB_STEP_SUMMARY
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Cannot sign in to Azure SQL**: the managed identity must be in the SQL admin group — run infra/deploy.sh" >> $GITHUB_STEP_SUMMARY
             echo "- **Migration failure** — check if migration is safe to re-run (EF migrations are idempotent by default)" >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -178,9 +165,9 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sync shared + staging config to App Configuration
         run: |
@@ -207,7 +194,7 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }
@@ -299,28 +286,15 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Run migrations against production database
         run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='production'].name" -o tsv)
-          CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" --name sql-connection-string \
-            --query value -o tsv)
-          echo "::add-mask::${CONN}"
+          # No password: the job signs in to Azure SQL with its az login.
           DOTNET_ENVIRONMENT=Production \
-          ConnectionStrings__appdb="${CONN}" \
+          ConnectionStrings__appdb="Server=tcp:sql-webprojectazureprefix.database.windows.net,1433;Initial Catalog=sqldb-webprojectazureprefix-prod;Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;" \
           dotnet ./migration/WebProject.MigrationService.dll \
             --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
 
@@ -332,7 +306,7 @@ jobs:
           else
             echo "## ❌ Migrate production database failed" >> $GITHUB_STEP_SUMMARY
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Cannot sign in to Azure SQL**: the managed identity must be in the SQL admin group — run infra/deploy.sh" >> $GITHUB_STEP_SUMMARY
             echo "- **Migration failure** — check if migration is safe to re-run (EF migrations are idempotent by default)" >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -350,9 +324,9 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sync production config to App Configuration
         run: |
@@ -430,7 +404,7 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }

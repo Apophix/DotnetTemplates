@@ -20,8 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ github.sha }}
-      stg_url: ${{ steps.urls.outputs.stg_url }}
-      prod_url: ${{ steps.urls.outputs.prod_url }}
+      stg_url: ${{ steps.stg.outputs.url }}
+      prod_url: ${{ steps.prod.outputs.url }}
     steps:
       - uses: actions/checkout@v7
 
@@ -59,37 +59,46 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_PRODUCTION }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_PRODUCTION }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_PRODUCTION }}
 
-      - name: Get API URLs from Container Apps
-        id: urls
+      - name: Get production API URL
+        id: prod
         run: |
-          STG_FQDN=$(az containerapp show \
-            --name app-webprojectazureprefix-api-stg --resource-group rg-webprojectazureprefix \
+          FQDN=$(az containerapp show \
+            --name app-webprojectazureprefix-api-production --resource-group rg-webprojectazureprefix-production \
             --query "properties.configuration.ingress.fqdn" -o tsv)
-          PROD_FQDN=$(az containerapp show \
-            --name app-webprojectazureprefix-api --resource-group rg-webprojectazureprefix \
+          echo "url=https://${FQDN}" >> $GITHUB_OUTPUT
+
+      # From here on, this job works in staging.
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
+
+      - name: Get staging API URL
+        id: stg
+        run: |
+          FQDN=$(az containerapp show \
+            --name app-webprojectazureprefix-api-staging --resource-group rg-webprojectazureprefix-staging \
             --query "properties.configuration.ingress.fqdn" -o tsv)
-          echo "stg_url=https://${STG_FQDN}" >> $GITHUB_OUTPUT
-          echo "prod_url=https://${PROD_FQDN}" >> $GITHUB_OUTPUT
-          echo "Staging API: https://${STG_FQDN}"
-          echo "Prod API:    https://${PROD_FQDN}"
+          echo "url=https://${FQDN}" >> $GITHUB_OUTPUT
 
       - name: Build and push API image
         run: |
-          az acr login --name crwebprojectazureprefix
+          az acr login --name crwebprojectazureprefixstaging
           docker build \
             -f WebProject.Api/Dockerfile \
-            -t crwebprojectazureprefix.azurecr.io/webproject-api:${{ github.sha }} \
+            -t crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ github.sha }} \
             .
-          docker push crwebprojectazureprefix.azurecr.io/webproject-api:${{ github.sha }}
+          docker push crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ github.sha }}
 
       - name: Build frontend (staging)
         working-directory: WebProject.Web
         env:
-          VITE_API_BASE_URL: ${{ steps.urls.outputs.stg_url }}
+          VITE_API_BASE_URL: ${{ steps.stg.outputs.url }}
         run: |
           for attempt in 1 2 3; do
             npm ci && break
@@ -105,7 +114,7 @@ jobs:
       - name: Build frontend (production)
         working-directory: WebProject.Web
         env:
-          VITE_API_BASE_URL: ${{ steps.urls.outputs.prod_url }}
+          VITE_API_BASE_URL: ${{ steps.prod.outputs.url }}
         run: |
           for attempt in 1 2 3; do
             npm ci && break
@@ -141,28 +150,15 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
 
       - name: Run migrations against staging database
         run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='staging'].name" -o tsv)
-          CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" --name sql-connection-string \
-            --query value -o tsv)
-          echo "::add-mask::${CONN}"
+          # No password: the job signs in to Azure SQL with its az login.
           DOTNET_ENVIRONMENT=Staging \
-          ConnectionStrings__appdb="${CONN}" \
+          ConnectionStrings__appdb="Server=tcp:sql-webprojectazureprefix-staging.database.windows.net,1433;Initial Catalog=sqldb-webprojectazureprefix-staging;Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;" \
           dotnet ./migration/WebProject.MigrationService.dll \
             --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
 
@@ -174,7 +170,7 @@ jobs:
           else
             echo "## ❌ Migrate staging database failed" >> $GITHUB_STEP_SUMMARY
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Cannot sign in to Azure SQL**: the managed identity must be in the SQL admin group — run infra/deploy.sh" >> $GITHUB_STEP_SUMMARY
             echo "- **Migration failure**: check if migration is safe to re-run (EF migrations are idempotent)" >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -192,9 +188,9 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
 
       - name: Sync shared + staging config to App Configuration
         run: |
@@ -212,9 +208,9 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             az containerapp update \
-              --name app-webprojectazureprefix-api-stg \
-              --resource-group rg-webprojectazureprefix \
-              --image crwebprojectazureprefix.azurecr.io/webproject-api:${{ github.sha }} \
+              --name app-webprojectazureprefix-api-staging \
+              --resource-group rg-webprojectazureprefix-staging \
+              --image crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ github.sha }} \
               --output none && break
             [ $attempt -lt 3 ] && { echo "Attempt $attempt/3 failed — retrying in 15s..."; sleep 15; } || exit 1
           done
@@ -225,37 +221,23 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }
           TOKEN=$(az_retry az staticwebapp secrets list \
-            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
+            --name swa-webprojectazureprefix-staging --resource-group rg-webprojectazureprefix-staging \
             --query properties.apiKey -o tsv)
           echo "::add-mask::${TOKEN}"
           echo "SWA_TOKEN=${TOKEN}" >> $GITHUB_ENV
 
-      - name: Deploy frontend → SWA staging environment
-        id: swa_deploy
+      - name: Deploy frontend → staging SWA
         uses: azure/static-web-apps-deploy@v1
         with:
           azure_static_web_apps_api_token: ${{ env.SWA_TOKEN }}
           action: upload
           app_location: ./web
           skip_app_build: true
-          deployment_environment: staging
-
-      - name: Set CORS allowed origin on staging Container App
-        run: |
-          SWA_URL="${{ steps.swa_deploy.outputs.static_web_app_url }}"
-          for attempt in 1 2 3; do
-            az containerapp update \
-              --name app-webprojectazureprefix-api-stg \
-              --resource-group rg-webprojectazureprefix \
-              --set-env-vars "Cors__AllowedOrigins=${SWA_URL}" \
-              --output none && break
-            [ $attempt -lt 3 ] && { echo "Attempt $attempt/3 failed — retrying in 15s..."; sleep 15; } || exit 1
-          done
 
       - name: Write job summary
         if: always()
@@ -312,28 +294,15 @@ jobs:
 
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_PRODUCTION }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_PRODUCTION }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_PRODUCTION }}
 
       - name: Run migrations against production database
         run: |
-          az_retry() {
-            local n=1 max=5 delay=15
-            until "$@"; do
-              (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
-              sleep $delay
-            done
-          }
-          KV=$(az_retry az keyvault list -g rg-webprojectazureprefix \
-            --query "[?tags.environment=='production'].name" -o tsv)
-          CONN=$(az_retry az keyvault secret show \
-            --vault-name "${KV}" --name sql-connection-string \
-            --query value -o tsv)
-          echo "::add-mask::${CONN}"
+          # No password: the job signs in to Azure SQL with its az login.
           DOTNET_ENVIRONMENT=Production \
-          ConnectionStrings__appdb="${CONN}" \
+          ConnectionStrings__appdb="Server=tcp:sql-webprojectazureprefix-production.database.windows.net,1433;Initial Catalog=sqldb-webprojectazureprefix-production;Authentication=Active Directory Default;Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;" \
           dotnet ./migration/WebProject.MigrationService.dll \
             --contentRoot "$PWD/migration"  # load the published appsettings*.json, not files in the repo root
 
@@ -345,7 +314,7 @@ jobs:
           else
             echo "## ❌ Migrate production database failed" >> $GITHUB_STEP_SUMMARY
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY
-            echo "- **Key Vault throttled**: too many requests — re-run the job" >> $GITHUB_STEP_SUMMARY
+            echo "- **Cannot sign in to Azure SQL**: the managed identity must be in the SQL admin group — run infra/deploy.sh" >> $GITHUB_STEP_SUMMARY
             echo "- **Migration failure**: check if migration is safe to re-run (EF migrations are idempotent)" >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -361,11 +330,31 @@ jobs:
           name: web-prod
           path: ./web
 
+      # Copy the image that staging tested. Each environment has its own registry and its own identity, and neither
+      # identity can reach the other registry, so this job signs in to both in turn.
       - uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID_STAGING }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_STAGING }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_STAGING }}
+
+      - name: Pull the tested image from the staging registry
+        run: |
+          az acr login --name crwebprojectazureprefixstaging
+          docker pull crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ github.sha }}
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_PRODUCTION }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID_PRODUCTION }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID_PRODUCTION }}
+
+      - name: Push it to the production registry
+        run: |
+          az acr login --name crwebprojectazureprefixproduction
+          docker tag crwebprojectazureprefixstaging.azurecr.io/webproject-api:${{ github.sha }} \
+            crwebprojectazureprefixproduction.azurecr.io/webproject-api:${{ github.sha }}
+          docker push crwebprojectazureprefixproduction.azurecr.io/webproject-api:${{ github.sha }}
 
       - name: Sync production config to App Configuration
         run: |
@@ -375,49 +364,46 @@ jobs:
             [ $attempt -lt 3 ] && { echo "Attempt $attempt/3 failed — retrying in 15s..."; sleep 15; } || exit 1
           done
 
-      - name: Get production SWA URL
-        id: swa_url
-        run: |
-          SWA_HOSTNAME=$(az staticwebapp show \
-            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
-            --query defaultHostname -o tsv)
-          echo "url=https://${SWA_HOSTNAME}" >> $GITHUB_OUTPUT
-
       - name: Pin traffic to current revision (pre-update)
         run: |
           # In multiple-revision mode, pin the current live revision so the new
           # revision starts at 0% traffic and doesn't immediately serve requests.
-          CURRENT_REVISION=$(az containerapp show \
-            --name app-webprojectazureprefix-api \
-            --resource-group rg-webprojectazureprefix \
-            --query "properties.latestRevisionName" -o tsv)
+          # "Live" is the revision with traffic, not the latest one: a release that failed
+          # leaves a newer revision at 0%, and pinning that one would put it live.
+          CURRENT_REVISION=$(az containerapp revision list \
+            --name app-webprojectazureprefix-api-production \
+            --resource-group rg-webprojectazureprefix-production \
+            --query "max_by([?properties.trafficWeight > \`0\`], &properties.trafficWeight).name" -o tsv)
+          if [ -z "${CURRENT_REVISION}" ]; then
+            echo "::error::No revision of the production API serves traffic."
+            exit 1
+          fi
           echo "Pinning traffic to current revision: ${CURRENT_REVISION}"
           az containerapp ingress traffic set \
-            --name app-webprojectazureprefix-api \
-            --resource-group rg-webprojectazureprefix \
+            --name app-webprojectazureprefix-api-production \
+            --resource-group rg-webprojectazureprefix-production \
             --revision-weight "${CURRENT_REVISION}=100" \
             --output none
           echo "CURRENT_REVISION=${CURRENT_REVISION}" >> $GITHUB_ENV
 
       - name: Create new prod revision at 0% traffic
         run: |
-          SHORT_SHA="${GITHUB_SHA:0:8}"
+          # The attempt number gives a re-run of a failed job its own revision.
+          SUFFIX="${GITHUB_SHA:0:8}-${GITHUB_RUN_ATTEMPT}"
           az containerapp update \
-            --name app-webprojectazureprefix-api \
-            --resource-group rg-webprojectazureprefix \
-            --image crwebprojectazureprefix.azurecr.io/webproject-api:${{ github.sha }} \
-            --set-env-vars "Cors__AllowedOrigins=${{ steps.swa_url.outputs.url }}" \
-            --revision-suffix "${SHORT_SHA}" \
+            --name app-webprojectazureprefix-api-production \
+            --resource-group rg-webprojectazureprefix-production \
+            --image crwebprojectazureprefixproduction.azurecr.io/webproject-api:${{ github.sha }} \
+            --revision-suffix "${SUFFIX}" \
             --output none
-          echo "SHORT_SHA=${SHORT_SHA}" >> $GITHUB_ENV
+          echo "REVISION=app-webprojectazureprefix-api-production--${SUFFIX}" >> $GITHUB_ENV
 
       - name: Wait for new revision to reach Running state
         run: |
-          REVISION="app-webprojectazureprefix-api--${SHORT_SHA}"
           for i in {1..24}; do
             STATUS=$(az containerapp revision show \
-              --name app-webprojectazureprefix-api \
-              --resource-group rg-webprojectazureprefix \
+              --name app-webprojectazureprefix-api-production \
+              --resource-group rg-webprojectazureprefix-production \
               --revision "${REVISION}" \
               --query "properties.runningState" -o tsv 2>/dev/null || echo "Unknown")
             echo "Attempt $i/24 — Revision ${REVISION} state: ${STATUS}"
@@ -432,9 +418,9 @@ jobs:
       - name: Shift 100% traffic to new revision
         run: |
           az containerapp ingress traffic set \
-            --name app-webprojectazureprefix-api \
-            --resource-group rg-webprojectazureprefix \
-            --revision-weight "app-webprojectazureprefix-api--${SHORT_SHA}=100" \
+            --name app-webprojectazureprefix-api-production \
+            --resource-group rg-webprojectazureprefix-production \
+            --revision-weight "${REVISION}=100" \
             --output none
 
       - name: Verify production health
@@ -458,16 +444,16 @@ jobs:
         if: success()
         run: |
           az containerapp revision list \
-            --name app-webprojectazureprefix-api \
-            --resource-group rg-webprojectazureprefix \
-            --query "[?name!='app-webprojectazureprefix-api--${SHORT_SHA}' && properties.active==\`true\`].name" \
+            --name app-webprojectazureprefix-api-production \
+            --resource-group rg-webprojectazureprefix-production \
+            --query "[?name!='${REVISION}' && properties.active==\`true\`].name" \
             -o tsv \
             | while read -r rev; do
                 [ -z "$rev" ] && continue
                 echo "Deactivating revision: $rev"
                 az containerapp revision deactivate \
-                  --name app-webprojectazureprefix-api \
-                  --resource-group rg-webprojectazureprefix \
+                  --name app-webprojectazureprefix-api-production \
+                  --resource-group rg-webprojectazureprefix-production \
                   --revision "$rev" \
                   --output none
               done
@@ -478,17 +464,17 @@ jobs:
             local n=1 max=5 delay=15
             until "$@"; do
               (( n++ >= max )) && { echo "ERROR: command failed after $((max)) attempts: $*" >&2; return 1; }
-              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..."
+              echo "Attempt $((n-1))/$((max-1)) failed — retrying in ${delay}s..." >&2
               sleep $delay
             done
           }
           TOKEN=$(az_retry az staticwebapp secrets list \
-            --name swa-webprojectazureprefix --resource-group rg-webprojectazureprefix \
+            --name swa-webprojectazureprefix-production --resource-group rg-webprojectazureprefix-production \
             --query properties.apiKey -o tsv)
           echo "::add-mask::${TOKEN}"
           echo "SWA_TOKEN=${TOKEN}" >> $GITHUB_ENV
 
-      - name: Deploy frontend → SWA production
+      - name: Deploy frontend → production SWA
         uses: azure/static-web-apps-deploy@v1
         with:
           azure_static_web_apps_api_token: ${{ env.SWA_TOKEN }}
@@ -501,7 +487,7 @@ jobs:
         run: |
           if [ "${{ job.status }}" = "success" ]; then
             echo "## ✅ Deploy to production" >> $GITHUB_STEP_SUMMARY
-            echo "Revision: app-webprojectazureprefix-api--${SHORT_SHA}" >> $GITHUB_STEP_SUMMARY
+            echo "Revision: ${REVISION}" >> $GITHUB_STEP_SUMMARY
           else
             echo "## ❌ Deploy to production failed" >> $GITHUB_STEP_SUMMARY
             echo "Check the failed step above. Common causes:" >> $GITHUB_STEP_SUMMARY

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RG="rg-webprojectazureprefix"
-
 # Parse arguments
 SCOPE=""
 PR_LABEL=""
@@ -57,22 +55,20 @@ print(json.dumps(flat))
 PYEOF
 }
 
-# Resolve the App Configuration store by environment tag.
-# Production scope uses the production-tagged store; all other scopes use the staging store.
-# This keeps staging CI writes completely isolated from the production store.
+# Each environment has its own resource group, with one App Configuration store.
+# Production scope uses the production store; all other scopes use the staging store.
 if [[ "$SCOPE" == "production" ]]; then
-  _ENV_TAG="production"
+  RG="rg-webprojectazureprefix-production"
 else
-  _ENV_TAG="staging"
+  RG="rg-webprojectazureprefix-staging"
 fi
 
-STORE=$(az appconfig list -g "$RG" \
-  --query "[?tags.environment=='${_ENV_TAG}'].name | [0]" -o tsv)
+STORE=$(az appconfig list -g "$RG" --query "[0].name" -o tsv)
 if [[ -z "$STORE" ]]; then
-  echo "ERROR: No App Configuration store with tag environment='${_ENV_TAG}' found in resource group '${RG}'" >&2
+  echo "ERROR: No App Configuration store found in resource group '${RG}'" >&2
   exit 1
 fi
-echo "Using App Configuration store: $STORE (environment=${_ENV_TAG})"
+echo "Using App Configuration store: $STORE"
 
 # ── Teardown ──────────────────────────────────────────────────────────────────
 if [[ "$TEARDOWN" == "true" ]]; then
@@ -121,16 +117,16 @@ for key, value in section.items():
         vault_name = value.get('keyVaultName', '')
 
         if not vault_name:
-            # Resolve vault by environment tag
+            # The resource group holds one environment, so it has one vault
             result = subprocess.run(
                 ['az', 'keyvault', 'list', '-g', rg,
-                 '--query', f"[?tags.environment=='{label}'].name",
+                 '--query', '[].name',
                  '-o', 'tsv'],
                 capture_output=True, text=True, check=True
             )
             vault_name = result.stdout.strip()
             if not vault_name or '\n' in vault_name:
-                print(f"ERROR: Expected exactly one Key Vault with tag environment='{label}', got: {vault_name!r}", file=sys.stderr)
+                print(f"ERROR: Expected exactly one Key Vault in {rg}, got: {vault_name!r}", file=sys.stderr)
                 sys.exit(1)
 
         uri = f"https://{vault_name}.vault.azure.net/secrets/{secret_name}"
@@ -281,6 +277,19 @@ case "$SCOPE" in
     ;;
 
   production)
+    # Production has its own store, so it needs the shared keys too. The built appsettings files hold the plain ones,
+    # but not the Key Vault references.
+    export _SECTION_JSON
+    _SECTION_JSON=$(api_section_json shared)
+    export _LABEL=""
+    export _STORE="$STORE"
+    export _RG="$RG"
+    export _FF_SCOPE="shared"
+    export _FF_CONFIG_PATH="config/featureflags.yaml"
+
+    upsert_config_keys "shared" ""
+    bootstrap_feature_flags "shared" ""
+
     export _SECTION="production"
     export _SECTION_JSON
     _SECTION_JSON=$(api_section_json production)

@@ -28,7 +28,8 @@
 # With the Azure infrastructure, an API value can be a Key Vault reference instead:
 #   Some:Secret:
 #     keyVaultSecret: some-secret      # REQUIRED: the secret's name in the vault
-#     keyVaultName: my-vault           # OPTIONAL: when absent, the sync script finds the vault by environment tag
+#     keyVaultName: my-vault           # OPTIONAL: when absent, the sync script uses the environment's vault
+#                                        (App Service: a reference under "shared" needs it, because there are two vaults)
 # The built appsettings files leave Key Vault references out. config/sync-appconfig*.sh puts apps.api (shared,
 # staging, production) into Azure App Configuration, which resolves the references at runtime.
 
