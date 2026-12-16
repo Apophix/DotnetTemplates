@@ -22,11 +22,7 @@ public static class AppConfigurationExtensions
 
                 builder.Configuration.AddAzureAppConfiguration(options =>
                     options.Connect(new Uri(endpoint), credential)
-                           .Select(KeyFilter.Any, LabelFilter.Null)       // shared keys (no label)
-                           .Select(KeyFilter.Any, environment)             // environment overrides (e.g. "staging", "production")
-                           .Select(KeyFilter.Any,
-                               string.IsNullOrEmpty(slotLabel) ? LabelFilter.Null : slotLabel) // PR slot overrides
-                           .UseFeatureFlags()
+                           .SelectLabels(environment, slotLabel)
                            .ConfigureKeyVault(kv => kv.SetCredential(credential))
                            .ConfigureRefresh(refresh => refresh
                                .Register("Sentinel", refreshAll: true)));
@@ -39,6 +35,30 @@ public static class AppConfigurationExtensions
             builder.Services.AddFeatureManagement();
 
             return builder;
+        }
+    }
+
+    extension(AzureAppConfigurationOptions options)
+    {
+        /// <summary>
+        /// Loads keys and feature flags: shared (no label), then the environment ("staging", "production"), then the
+        /// PR slot ("pr12"), if any. The last one wins, so never select the same label twice: that moves it to the end.
+        /// </summary>
+        public AzureAppConfigurationOptions SelectLabels(string environment, string? slotLabel)
+        {
+            string[] labels = string.IsNullOrEmpty(slotLabel)
+                ? [LabelFilter.Null, environment]
+                : [LabelFilter.Null, environment, slotLabel];
+
+            foreach (var label in labels)
+                options.Select(KeyFilter.Any, label);
+
+            // Without its own Select calls, UseFeatureFlags loads only the shared flags, after all the others.
+            return options.UseFeatureFlags(flags =>
+            {
+                foreach (var label in labels)
+                    flags.Select(KeyFilter.Any, label);
+            });
         }
     }
 

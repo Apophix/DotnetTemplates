@@ -111,6 +111,11 @@ for key, value in section.items():
         secret_name = value.get('keyVaultSecret', '')
         vault_name = value.get('keyVaultName', '')
 
+        if not vault_name and not label:
+            # Staging and production have one store but two vaults, so a shared key cannot point to both.
+            print(f"ERROR: {key}: put this Key Vault reference under 'staging' and 'production', or set keyVaultName", file=sys.stderr)
+            sys.exit(1)
+
         if not vault_name:
             # Resolve vault by environment tag
             result = subprocess.run(

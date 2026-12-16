@@ -19,6 +19,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Sample.Application\Sample.Application.csproj" />
     <ProjectReference Include="..\Sample.Infrastructure\Sample.Infrastructure.csproj" />
+    <ProjectReference Include="..\WebProject.Api\WebProject.Api.csproj" />
   </ItemGroup>
 
 </Project>
